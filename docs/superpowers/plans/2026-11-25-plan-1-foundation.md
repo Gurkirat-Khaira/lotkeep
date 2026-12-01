@@ -335,7 +335,7 @@ it("suite variants normalize equal", () => {
 ### Task 7: Hash-chained audit log
 
 **Files:**
-- Create: `packages/db/src/schema/audit.ts` (`audit_events(dealer_id, id, seq bigint, at, actor_user_id, location_id null, request_id, action, target, meta jsonb, prev_hash, hash)`, unique `(dealer_id, seq)`), migration `0003_audit.sql` (revoke UPDATE/DELETE/TRUNCATE from `dms_app`; trigger raising on UPDATE/DELETE), `packages/db/src/audit.ts`, `packages/db/test/audit.test.ts`
+- Create: `packages/db/src/schema/audit.ts` (`audit_events(dealer_id, id, seq bigint, at, actor_user_id, location_id null, request_id, action, target, meta jsonb, prev_hash, hash)`, unique `(dealer_id, seq)`), migration `0006_audit.sql` (numbers shifted, see ADR 0006: `pnpm db:generate --name audit` picks the next free number; revoke UPDATE/DELETE/TRUNCATE from `dms_app`; trigger raising on UPDATE/DELETE), `packages/db/src/audit.ts`, `packages/db/test/audit.test.ts`
 
 **Interfaces:**
 - Produces:

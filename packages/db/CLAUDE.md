@@ -11,4 +11,4 @@
   - Keep `drizzle-kit check` clean.
 - **Leak suite:** every table with `dealer_id` must be registered (`registerTenantTable` / `registerLocationTable`), otherwise the catalog test fails. Global tables go in `GLOBAL_TABLES` with a comment explaining why.
 - **Audit log:** append only through `appendAudit`. Never UPDATE or DELETE `audit_events` (the role and trigger forbid it). `meta` must not contain PII keys.
-- **Tests:** per-worker databases cloned from `dms_test_template`. Seed with `test/helpers/seed.ts`; each test seeds its own dealers.
+- **Tests:** per-worker databases `dms_test_<prefix>_<n>` cloned from `dms_test_<prefix>_template` (set up by `dbTestConfig("<prefix>")` in each package's `vitest.config.ts`). Seed with `test/helpers/seed.ts`; each test seeds its own dealers.

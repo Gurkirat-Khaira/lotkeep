@@ -30,3 +30,7 @@ Thumbs.db
 .idea/
 .vscode/*
 !.vscode/extensions.json
+
+# Local research working files (deep-research skill)
+research_notes/
+reports/
