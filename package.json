@@ -3,7 +3,7 @@
   "private": true,
   "license": "AGPL-3.0-only",
   "type": "module",
-  "packageManager": "pnpm@12.23.0",
+  "packageManager": "pnpm@12.25.1",
   "engines": {
     "node": ">=22 <23"
   },
@@ -15,7 +15,7 @@
     "lint": "biome check .",
     "lint:fix": "biome check --write .",
     "typecheck": "turbo run typecheck",
-    "verify": "pnpm lint && pnpm typecheck && pnpm test",
+    "verify": "pnpm lint && pnpm typecheck && DMS_COVERAGE=1 pnpm test",
     "brand:sync": "tsx packages/brand/scripts/sync.ts && pnpm --filter @dms/scripts test repo-hygiene",
     "dev:up": "scripts/dev.sh up",
     "dev:down": "scripts/dev.sh down",

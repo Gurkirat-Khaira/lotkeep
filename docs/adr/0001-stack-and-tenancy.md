@@ -27,7 +27,7 @@ with `tsx`/Vitest, so there is no build step between packages.
 | Tool | Version | Note |
 |---|---|---|
 | Node | 22 (`.nvmrc`, `engines`) | owner has 22.23.5 |
-| pnpm | 12.23.0 (`packageManager`) | owner's installed version |
+| pnpm | 12.25.1 (`packageManager`) | bumped from 12.23.0 in Task 6.1; pnpm switches to it automatically |
 | TypeScript | **6.0.3** | 7.0 (native compiler) exists; we stay on 6.x until the tools that use the TypeScript JS API (e.g. TanStack Router plugin, drizzle-kit) support 7 |
 | @types/node | 22.20.7 | matches the Node 22 runtime, not the latest 26.x types |
 | turbo / tsx / vitest / biome / zod | 2.11.13 / 4.23.15 / 5.1.2 / 2.6.9 / 4.6.7 | exact versions, no ranges |
@@ -40,6 +40,7 @@ with `tsx`/Vitest, so there is no build step between packages.
   than 24 hours ago, so a hijacked release has a day to be caught before we can install it.
   Dependabot's 7-day cooldown sits on top of this. To take an urgent security fix sooner, add it to
   `minimumReleaseAgeExclude` in `pnpm-workspace.yaml` with a comment and the date.
+- `overrides` in `pnpm-workspace.yaml` moves `@esbuild-kit/core-utils`' esbuild (dev-only, via drizzle-kit) to 0.25.12, past GHSA-67mh-4wv8-2f99. Remove it when drizzle-kit drops `@esbuild-kit` (Task 6.1).
 - pnpm 12 blocks dependency build scripts by default. `pnpm-workspace.yaml` → `allowBuilds` lists each decision; `esbuild: false`, because esbuild ships its binary as an optional dependency and needs no postinstall.
 
 ## Consequences

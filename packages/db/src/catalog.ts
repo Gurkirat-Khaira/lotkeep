@@ -9,6 +9,7 @@ import {
   listLocationTables,
   listTenantTables,
   ROOT_TABLE,
+  ROOT_TABLE_PRIVILEGES,
 } from "./registry";
 
 type Exec = { execute: (q: ReturnType<typeof sql>) => Promise<{ rows: unknown[] }> };
@@ -33,6 +34,8 @@ export type CatalogReport = {
   roleProblems: string[];
   /** Global tables that look dealer-scoped (FK to a tenant table, or a *dealer* column). */
   globalTableProblems: string[];
+  /** Tables where dms_app's actual SELECT/INSERT/UPDATE/DELETE differ from the declaration. */
+  privilegeMismatches: string[];
 };
 
 /** The predicate as Postgres stores it (pg_policies.qual / with_check). */
@@ -115,6 +118,7 @@ export async function checkCatalog(db: Exec): Promise<CatalogReport> {
       .map((r) => r.name),
     forbiddenRelations: rels.filter((r) => KIND[r.kind]).map((r) => `${r.name} (${KIND[r.kind]})`),
     roleProblems: await roleProblems(db),
+    privilegeMismatches: await privilegeMismatches(db),
     globalTableProblems: await globalTableProblems(db, new Set(tenant.map((t) => t.name))),
   };
 }
@@ -240,6 +244,86 @@ async function globalTableProblems(db: Exec, tenantTables: Set<string>): Promise
       if (fk.from === g && tenantTables.has(fk.to)) problems.push(`${g} references ${fk.to}`);
     }
     for (const c of cols) if (c.table === g) problems.push(`${g} has column ${c.column}`);
+  }
+  return problems;
+}
+
+const PRIVS = [
+  "SELECT",
+  "INSERT",
+  "UPDATE",
+  "DELETE",
+  "TRUNCATE",
+  "REFERENCES",
+  "TRIGGER",
+] as const;
+const COLUMN_PRIVS = ["SELECT", "INSERT", "UPDATE", "REFERENCES"] as const;
+
+/**
+ * Compares dms_app's actual privileges with what each relation declared. It always checks the role
+ * `dms_app` by name (whatever role this session is), counts PUBLIC grants and memberships, and
+ * covers column-level grants, TRUNCATE/REFERENCES/TRIGGER, sequences, undeclared relations and
+ * declared relations that don't exist.
+ */
+async function privilegeMismatches(db: Exec): Promise<string[]> {
+  const declared = new Map<string, readonly string[]>([
+    ...listTenantTables().map((e) => [e.name, e.app] as const),
+    [ROOT_TABLE, ROOT_TABLE_PRIVILEGES],
+    ...Object.entries(GLOBAL_TABLE_PRIVILEGES as Record<string, readonly string[]>),
+  ]);
+  const rows = (
+    await db.execute(sql`
+      select c.relname as name,
+        ${sql.join(
+          PRIVS.map(
+            (p) => sql`has_table_privilege('dms_app', c.oid, ${p}) as ${sql.raw(`"t_${p}"`)}`,
+          ),
+          sql`, `,
+        )},
+        ${sql.join(
+          COLUMN_PRIVS.map(
+            (p) => sql`has_any_column_privilege('dms_app', c.oid, ${p}) as ${sql.raw(`"c_${p}"`)}`,
+          ),
+          sql`, `,
+        )},
+        case when c.relkind = 'S' then
+          has_sequence_privilege('dms_app', c.oid, 'USAGE')
+          or has_sequence_privilege('dms_app', c.oid, 'SELECT')
+          or has_sequence_privilege('dms_app', c.oid, 'UPDATE')
+        else false end as seq_any
+      from pg_class c join pg_namespace n on n.oid = c.relnamespace
+      where n.nspname = 'app' and c.relkind in ('r', 'p', 'v', 'm', 'f', 'S')`)
+  ).rows as Record<string, unknown>[];
+
+  const problems: string[] = [];
+  const seen = new Set<string>();
+  for (const row of rows) {
+    const name = String(row.name);
+    seen.add(name);
+    const table = PRIVS.filter((p) => row[`t_${p}`] === true);
+    const columnOnly = COLUMN_PRIVS.filter((p) => row[`c_${p}`] === true && !table.includes(p));
+    const want = declared.get(name);
+    if (!want) {
+      if (table.length || columnOnly.length || row.seq_any === true) {
+        problems.push(`${name}: dms_app has privileges on an undeclared relation`);
+      }
+      continue;
+    }
+    const extra = table.filter((p) => !want.includes(p));
+    const missing = want.filter((p) => !table.includes(p as (typeof PRIVS)[number]));
+    const declaredText = [...want].join(",");
+    if (extra.length)
+      problems.push(`${name}: dms_app has ${extra.join(",")}, declared ${declaredText}`);
+    if (columnOnly.length) {
+      problems.push(
+        `${name}: dms_app has column-level ${columnOnly.join(",")}, declared ${declaredText}`,
+      );
+    }
+    if (missing.length)
+      problems.push(`${name}: dms_app lacks ${missing.join(",")}, declared ${declaredText}`);
+  }
+  for (const name of declared.keys()) {
+    if (!seen.has(name)) problems.push(`${name}: declared but missing`);
   }
   return problems;
 }

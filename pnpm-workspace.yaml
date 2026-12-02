@@ -5,3 +5,7 @@ packages:
 allowBuilds:
   esbuild: false
 minimumReleaseAge: 1440 # minutes: never install a version published less than a day ago (ADR 0001)
+overrides:
+  # drizzle-kit 0.31 pulls esbuild ~0.18 through @esbuild-kit (GHSA-67mh-4wv8-2f99, dev-only).
+  # Move it to a patched release; db:check and db:generate are tested with it (Task 6.1).
+  "@esbuild-kit/core-utils>esbuild": "0.25.12"

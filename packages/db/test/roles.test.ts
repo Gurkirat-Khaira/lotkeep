@@ -44,19 +44,6 @@ describe("database roles", () => {
     expect(r[0]).toEqual({ owner: "dms_owner", rolsuper: false, rolbypassrls: false });
   });
 
-  it("app role gets CRUD on tables the owner creates", async () => {
-    await ownerSql`create table if not exists app.role_probe (id int)`;
-    try {
-      await appSql`insert into app.role_probe values (1)`;
-      expect((await appSql`select count(*)::int as n from app.role_probe`)[0]?.n).toBeGreaterThan(
-        0,
-      );
-      await appSql`delete from app.role_probe`;
-    } finally {
-      await ownerSql`drop table app.role_probe`;
-    }
-  });
-
   it("postgres is not exposed beyond localhost", () => {
     const ports = composePorts("postgres");
     expect(ports).toHaveLength(1);

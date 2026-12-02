@@ -17,7 +17,23 @@ export type Sample = (
   ctx: SampleContext,
 ) => Record<string, unknown>;
 
-export type TenantTableEntry = { name: string; table: PgTable; sample: Sample; location: boolean };
+/** What the app role may do on a table. Checked exactly by checkCatalog (privilegeMismatches). */
+export type TablePrivilege = "SELECT" | "INSERT" | "UPDATE" | "DELETE";
+export const ALL_TABLE_PRIVILEGES: readonly TablePrivilege[] = [
+  "SELECT",
+  "INSERT",
+  "UPDATE",
+  "DELETE",
+];
+
+export type TenantTableEntry = {
+  name: string;
+  table: PgTable;
+  sample: Sample;
+  location: boolean;
+  /** Exactly what dms_app holds on this table. Required: least privilege is never implicit. */
+  app: readonly TablePrivilege[];
+};
 
 /** Tables without dealer_id, on purpose. Each needs a reason. */
 export const GLOBAL_TABLES = [
@@ -31,6 +47,8 @@ export const GLOBAL_TABLE_PRIVILEGES: Record<(typeof GLOBAL_TABLES)[number], rea
 
 /** The tenant root: RLS on its own `id`, checked separately by the leak suite. */
 export const ROOT_TABLE = "dealers";
+/** dms_app on the root table (RLS keeps each dealer to its own row). */
+export const ROOT_TABLE_PRIVILEGES: readonly TablePrivilege[] = ALL_TABLE_PRIVILEGES;
 
 const entries: TenantTableEntry[] = [];
 
@@ -38,7 +56,12 @@ function columns(table: PgTable): Set<string> {
   return new Set(getTableConfig(table).columns.map((c) => c.name));
 }
 
-function register(table: PgTable, sample: Sample, location: boolean): void {
+function register(
+  table: PgTable,
+  sample: Sample,
+  location: boolean,
+  app: readonly TablePrivilege[],
+): void {
   const { name, schema } = getTableConfig(table);
   if (schema !== "app") throw new Error(`${name}: tenant tables live in schema app`);
   if (entries.some((e) => e.name === name)) throw new Error(`${name} is already registered`);
@@ -49,16 +72,24 @@ function register(table: PgTable, sample: Sample, location: boolean): void {
   if (!location && cols.has("location_id")) {
     throw new Error(`${name} has location_id: use registerLocationTable`);
   }
-  entries.push({ name, table, sample, location });
+  entries.push({ name, table, sample, location, app });
 }
 
-export function registerTenantTable(table: PgTable, sample: Sample): void {
-  register(table, sample, false);
+export function registerTenantTable(
+  table: PgTable,
+  sample: Sample,
+  opts: { app: readonly TablePrivilege[] },
+): void {
+  register(table, sample, false, opts.app);
 }
 
 /** A location-scoped table (also a tenant table). Task 9's API location suite iterates these. */
-export function registerLocationTable(table: PgTable, sample: Sample): void {
-  register(table, sample, true);
+export function registerLocationTable(
+  table: PgTable,
+  sample: Sample,
+  opts: { app: readonly TablePrivilege[] },
+): void {
+  register(table, sample, true, opts.app);
 }
 
 /** Registered tenant tables in registration order (parents before children). */

@@ -98,6 +98,44 @@ describe("repo hygiene", () => {
     expect(offenders).toEqual([]);
   });
 
+  it("postgres image is 16.16 or later and every image is pinned by digest", () => {
+    const compose = read("docker/compose.dev.yml");
+    const images = [
+      ...compose.matchAll(/^(?:\s+image:\s*(\S+)|x-minio-image:\s*&minio-image\s+(\S+))/gm),
+    ]
+      .map((m) => m[1] ?? m[2] ?? "")
+      .filter((i) => !i.startsWith("*"));
+    expect(images.length).toBeGreaterThan(0);
+    for (const i of images) expect(i, i).toMatch(/@sha256:[0-9a-f]{64}$/);
+    const pg = images.find((i) => i.startsWith("postgres:"));
+    const [, major, minor] = pg?.match(/^postgres:(\d+)\.(\d+)/) ?? [];
+    expect(Number(major)).toBe(16);
+    expect(Number(minor)).toBeGreaterThanOrEqual(16);
+  });
+
+  it("library and app source never use console (pino redaction is the only log path)", () => {
+    const offenders = repoFiles().filter(
+      (f) =>
+        /^(packages|apps)\/[^/]+\/src\/.*\.(m?[jt]sx?)$/.test(f) && /\bconsole\./.test(read(f)),
+    );
+    expect(offenders).toEqual([]);
+  });
+
+  it("log calls never format values into the message", () => {
+    // Any logger-style call (any receiver, args may start on the next line) whose message is a
+    // template literal, a %-format string, or a string concatenated with a value.
+    const formatted =
+      /\.(?:log|trace|debug|info|warn|error|fatal)\(\s*(?:`|(["'])(?:(?!\1).)*%[sdoOji]|(["'])(?:(?!\2).)*\2\s*\+)/;
+    const offenders = repoFiles().filter(
+      (f) =>
+        /\.(m?[jt]sx?)$/.test(f) &&
+        !/(^|\/)(test|e2e)\//.test(f) &&
+        !f.startsWith(".claude/") &&
+        formatted.test(read(f)),
+    );
+    expect(offenders).toEqual([]);
+  });
+
   it("brand SVGs carry no embedded metadata", () => {
     for (const f of glob("brand/assets/*.svg")) {
       expect(read(f), f).not.toMatch(/<metadata|c2pa/i);

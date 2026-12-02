@@ -43,6 +43,13 @@
       "when": 1795762362868,
       "tag": "0005_data_keys_guard_v2",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1796170425063,
+      "tag": "0006_least_privilege",
+      "breakpoints": true
     }
   ]
 }

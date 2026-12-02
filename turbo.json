@@ -9,7 +9,8 @@
       "dependsOn": ["^typecheck"]
     },
     "test": {
-      "outputs": []
+      "outputs": [],
+      "env": ["DMS_COVERAGE"]
     },
     "test:slow": {
       "cache": false

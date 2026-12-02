@@ -7,7 +7,7 @@ x-minio-image: &minio-image cgr.dev/chainguard/minio:latest@sha256:b9b1cce81a4a6
 
 services:
   postgres:
-    image: postgres:16.6-alpine@sha256:1d04b9ba1d4996401f2552b51beda8187f175c0645c091e4781134fc9c9a3eef
+    image: postgres:16.16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
     environment:
       POSTGRES_DB: dms
       POSTGRES_USER: postgres
