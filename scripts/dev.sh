@@ -12,7 +12,8 @@ if [ ! -f "$env_file" ]; then
   echo "No local .env yet. Run scripts/setup.sh first." >&2
   exit 1
 fi
-compose() { docker compose --env-file "$env_file" -f docker/compose.dev.yml "$@"; }
+# shellcheck source=lib/compose.sh
+source scripts/lib/compose.sh
 
 cmd="${1:-}"
 shift || true
@@ -23,6 +24,7 @@ case "$cmd" in
       exit 1
     fi
     compose up -d --wait postgres minio
+    scripts/db-bootstrap.sh
     compose --profile init run --rm minio-init
     echo "Postgres on 127.0.0.1:5432, MinIO on 127.0.0.1:9000 (console :9001)."
     ;;
