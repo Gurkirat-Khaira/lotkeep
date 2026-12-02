@@ -1,5 +1,7 @@
-# Plan 1 — Secure Foundation Implementation Plan (v5)
+# Plan 1 — Secure Foundation Implementation Plan (v6)
 
+> **v6 (2026-12-01):** Tasks 7–18 were rewritten per `docs/superpowers/specs/2026-12-01-plan-1-revision-design.md` (owner-approved), using `docs/research/Plan 1 library facts 2026.md`. Tasks 1–6 were built to v5 and are unchanged. Corrections to them live in ADRs 0004–0006. A new Task 7 (dealer listing) was inserted and the old Task 13 was split in three, so the old Tasks 7–15 are now 8–18.
+>
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking. Use `/plan-next` to pick up the next unchecked task and `/handoff` before ending a session.
 
 **Goal:** Build the foundation every DMS module sits on:
@@ -68,6 +70,21 @@ Task 1 **builds around them and must not overwrite them**. Change them only when
   - API p95 ≤ **150 ms** for list endpoints on the seed data set (local).
   - CI fails if a budget is exceeded.
 - **Accessibility:** WCAG 2.1 AA. Playwright E2E runs axe on every page it visits, with zero serious or critical violations.
+- **Database roles:**
+  - `dms_owner`: migrations;
+  - `dms_app`: runtime, NOBYPASSRLS;
+  - `dms_lister`: NOLOGIN BYPASSRLS. It owns only the two dealer-listing functions, and its only member is `dms_owner` (SET, not INHERIT);
+  - `dms_auth`: Better Auth only, no tenant tables (Task 11);
+  - `dms_worker`: background jobs, NOBYPASSRLS, may call `list_dealer_ids` (Task 17).
+  - A login session never has BYPASSRLS by default. Only `dms_owner` (migrations) can `SET ROLE dms_lister`, and it never inherits it. Its power is no greater than what it already has as table owner.
+- **Auth policy** (owner decisions 2026-12-01):
+  - public sign-up is off;
+  - a passkey with user verification counts as MFA;
+  - "trust this device" is disabled;
+  - sessions: 30-minute idle, 12-hour absolute;
+  - TOTP and password lockout: 5 failures in 15 minutes lock the account for 15 minutes;
+  - backup codes are stored encrypted with `DMS_AUTH_SECRET` (ADR 0007).
+- **Migrations:** never number them by hand. Use `pnpm db:generate --name <name>` (or `--custom`) and let drizzle-kit choose the number.
 - Lint and format with **Biome**; unit tests with **Vitest**; E2E with **Playwright**. Windows host: work inside **WSL2** with Docker Desktop; commands are bash.
 
 ## Approved dependencies
@@ -83,6 +100,10 @@ Anything not listed here needs the owner's OK first. Record the reason in an ADR
   - quality: `@biomejs/biome`, `vitest`, `@vitest/coverage-v8`, `@playwright/test`, `@axe-core/playwright`;
   - database: `drizzle-kit`.
 - **Tools outside npm** (installed by the owner, Part A of the starter prompt): Node 22, pnpm via corepack, Docker Desktop, `gh`, and `gitleaks` **≥ 8.19** from the GitHub release binary. Ubuntu's apt package is older and lacks `gitleaks git`.
+- **Added in v6** (owner approval, 2026-12-01). Exact pins are in each task:
+  - runtime: `@better-auth/drizzle-adapter`, `@better-auth/passkey` (and its `@simplewebauthn/*` dependencies), `radix-ui` (the unified package used by current shadcn; replaces `@radix-ui/*`), `cn` (replaces `clsx` + `tailwind-merge`);
+  - dev: `tw-animate-css`, `shadcn` (CLI and `shadcn/tailwind.css`).
+- **Rejected in v6:** `next-themes` (use the local `useTheme` hook) and `hono-rate-limiter` (use our own limiter).
 - **Not allowed:** image libraries (`sharp` etc.), `size-limit`, lodash, moment, any ORM or auth library besides the above. PNG icons are rendered with Playwright (already approved) and bundle size is measured with Node's `zlib`.
 
 ## Definition of Done (every task)
@@ -92,6 +113,8 @@ Anything not listed here needs the owner's OK first. Record the reason in an ADR
 3. Every new tenant table is registered in the leak suite. Every new route has Zod input, `requireMfa`, a role guard, location scoping where needed, and an audit event for writes.
 4. The `security-reviewer` subagent ran on tasks touching tenancy, auth, crypto, licensing or PII, and its findings are fixed or recorded in an ADR.
 5. The plan checkbox is ticked and there is one commit with the given message. Any open decision has an ADR in `docs/adr/`.
+6. `checkCatalog` is green: every new table is registered, with one canonical policy, no views, no extra grants, and no unlisted SECURITY DEFINER functions.
+7. **The owner has reviewed the diff and said to commit.** Then: one PR, squash-merged after the owner approves the merge.
 
 ## Stop and ask the owner when
 
@@ -102,25 +125,48 @@ Anything not listed here needs the owner's OK first. Record the reason in an ADR
 
 ## Testing setup (applies to all DB tests)
 
-- Vitest `globalSetup` runs migrations once into a template database `dms_test_template`. Each Vitest worker clones it to `dms_test_<workerId>` (`CREATE DATABASE … TEMPLATE …`), so tests run in parallel without sharing rows.
+- Each package's `vitest.config.ts` uses `dbTestConfig("<prefix>")` from `@dms/db/testing/vitest`. Vitest `globalSetup` migrates a template database, `dms_test_<prefix>_template`, once, and each worker clones it to `dms_test_<prefix>_<n>`. Packages never share or drop each other's databases.
 - Helpers in `packages/db/test/helpers/`: `seedDealer()`, `seedLocation()`, `seedUser(role, locations)`, `asApp()`, `asOwner()`. Every test seeds what it needs; there are no shared fixtures across files.
 - Tests use `FixedClock` from `@dms/core`.
+- The worker's app pool has **one** connection, so every test reuses a connection after a transaction. Concurrency tests use `openAppDb()` / `inDealer()` for a second connection and release open transactions in `finally`.
+- `@dms/db/testing` is for tests only: it throws outside Vitest, and a repo-hygiene test checks this.
+
+## Lessons from Tasks 1–6 (apply to every remaining task)
+
+1. **FORCE RLS applies to the table owner too.** Seed with `asOwner(dealerId, …)`. Anything that needs every dealer uses the lister functions (Task 7), never a bypass (ADR 0005).
+2. **Errors and logs never carry values.**
+   - Database failures surface as `DbError` (SQLSTATE plus names only).
+   - Crypto failures surface as `CryptoError` codes.
+   - Redaction works on key names, so PII never goes into a message string (ADRs 0005 and 0006, `packages/core/CLAUDE.md`).
+3. **Every table is registered and checked.** `registerTenantTable` / `registerLocationTable` cover tenant tables, and `GLOBAL_TABLES` with exact per-role privileges covers the rest. The leak suite is privilege-aware, so append-only tables pass, and its RLS checks require `DbError.rlsViolation` (Task 5).
+4. **Guards live in the database** (CHECK constraints and triggers with their own SQLSTATE `DMSxx`). App code is the second line of defense.
+5. **Use advisory locks, not hope, wherever two transactions can race on the same subject** (shredding, audit appends).
+6. **Use the injected `Clock` for every stored time** that a rule depends on.
+7. **Check every library's current docs first.** Research on 2026-12-01 found deprecated APIs and changed defaults in Better Auth, Query and shadcn.
+8. **Reviews find real bugs.** Run the security review on every task that touches tenancy, auth, crypto, licensing or PII, and give the owner time to `/code-review` before committing.
 
 ## Review Focus
 
 1. **Pooled connection reused after a transaction:** `app.dealer_id` reads back as `''`. Queries must return zero rows, never all rows. Pinned in Task 4 (`empty dealer setting returns no rows`).
-2. **Staff assigned to location A request a location-B record by ID** (or send `X-Location-Id: B`): they must get 404/403, never the record. Pinned in Task 9 (`sales at A cannot read B by id`).
-3. **A user in two dealers switches dealer between requests:** the second request must not see the first dealer's data. Pinned in Task 8 (`dealer switch does not leak`).
-4. **Calling the API directly without completing MFA:** every non-auth route returns 403 `mfa_required`. Pinned in Task 10 (`api rejects non-MFA session`).
+2. **Staff assigned to location A request a location-B record by ID** (or send `X-Location-Id: B`): they must get 404/403, never the record. Pinned in Task 10 (`sales at A cannot read B by id`).
+3. **A user in two dealers switches dealer between requests:** the second request must not see the first dealer's data. Pinned in Task 9 (`dealer switch does not leak`).
+4. **Calling the API directly without completing MFA:** every non-auth route returns 403 `mfa_required`. Pinned in Task 11 (`api rejects non-MFA session`).
 5. **Ciphertext copied between rows or customers:** decrypt must fail and never return another person's data. Pinned in Task 6 (`AAD mismatch throws`).
-6. **Forged or edited license key:** it must resolve to Community, never Pro. Pinned in Task 11 (`tampered payload fails`).
-7. **PII in logs:** a request carrying an SSN must not write it to any log line. Pinned in Task 3 (`logger redacts pii keys`) and Task 12 (`create customer logs no ssn`).
+6. **Forged or edited license key:** it must resolve to Community, never Pro. Pinned in Task 12 (`tampered payload fails`).
+7. **PII in logs:** a request carrying an SSN must not write it to any log line. Pinned in Task 3 (`logger redacts pii keys`) and Task 13 (`create customer logs no ssn`).
+8. **The app role tries to enumerate every dealer:** it must be refused, because only the worker may list dealers. Pinned in Task 7 (`app cannot list all dealers`).
+9. **A browser asks to "trust this device" to skip TOTP later:** refused, since MFA is mandatory on every sign-in. Pinned in Task 11 (`trust-device cannot skip MFA`).
+10. **A backup taken as a non-superuser silently misses dealers:** the backup must contain every dealer's rows. Pinned in Task 18 (`backup runs as a role that sees every dealer`).
 
-`scripts/test/review-focus.test.ts` (Task 15) checks that every pinned test name above exists in the test suite.
+`scripts/test/review-focus.test.ts` (Task 18) checks that every pinned test name above exists in the test suite.
 
 ## Task order and dependencies
 
-1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 → 9 → 10 → 11 → 12 → 13 → 14 → 15. Tasks 5–7 depend only on 4; Task 13 needs 10–12.
+1 → … → 6 (done) → 7 → 8 → 9 → 10 → 11 → 12 → 13 → 14 → 15 → 16 → 17 → 18.
+- Task 6.1 (hardening) comes first. Its `tenantRlsSql` grants and `privilegeMismatches` are used by every later migration.
+- Task 7 must come before 11 and 16 (`dealersForUser`) and 17 (`listDealerIds`).
+- Task 14 depends only on Tasks 1–3, so it may run before or alongside 9–13.
+- Tasks 15–16 need 11–14.
 
 ---
 
@@ -332,108 +378,296 @@ it("suite variants normalize equal", () => {
 - [x] **Step 4: Run**. Expected: PASS; coverage for `packages/crypto` ≥ 95%.
 - [x] **Step 5: Commit** `git commit -m "feat(crypto): envelope field encryption, per-customer keys, blind index"`
 
-### Task 7: Hash-chained audit log
+### Task 6.1: Hardening of Tasks 1–6 (owner request, 2026-12-02)
+
+A review of the finished tasks against what Tasks 1–6 and the research taught. It is numbered 6.1 so later task numbers stay the same.
 
 **Files:**
-- Create: `packages/db/src/schema/audit.ts` (`audit_events(dealer_id, id, seq bigint, at, actor_user_id, location_id null, request_id, action, target, meta jsonb, prev_hash, hash)`, unique `(dealer_id, seq)`), migration `0003_audit.sql` (revoke UPDATE/DELETE/TRUNCATE from `dms_app`; trigger raising on UPDATE/DELETE), `packages/db/src/audit.ts`, `packages/db/test/audit.test.ts`
+- Modify:
+  - `docker/compose.dev.yml`: `postgres:16.16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d`, replacing 16.6. That is a minor upgrade with the same data format;
+  - `docker/postgres/init/01-roles.sql`: drop the default table and sequence grants to `dms_app`;
+  - `packages/db/src/{registry,catalog,rls,tenant-tables}.ts`;
+  - `pnpm-workspace.yaml`: `overrides` to move `@esbuild-kit/core-utils`' esbuild to a patched release (≥ 0.25);
+  - `package.json`: `packageManager: pnpm@12.25.1`, and ADR 0001's version table;
+  - `README.md`: the quick start (`scripts/setup.sh` → `pnpm dev:up` → `pnpm db:migrate` → `pnpm verify`);
+  - `packages/db/package.json` and `packages/db/vitest.config.ts`: a coverage floor (lines/functions ≥ 90%).
+- Create:
+  - a migration from `pnpm db:generate --custom --name least_privilege`. It contains `ALTER DEFAULT PRIVILEGES FOR ROLE dms_owner IN SCHEMA app REVOKE SELECT, INSERT, UPDATE, DELETE ON TABLES FROM dms_app` (and the same for sequences). Existing explicit grants stay;
+  - tests in `scripts/test/repo-hygiene.test.ts`, `packages/db/test/leak-suite.test.ts` and `packages/db/test/roles.test.ts`.
 
 **Interfaces:**
 - Produces:
-  - `appendAudit(tx: AppTx, e: { actorUserId: string | null; locationId?: string; requestId?: string; action: AuditAction; target: string; meta?: Record<string, unknown> }): Promise<void>`;
-  - `verifyAuditChain(dealerId: string): Promise<{ ok: true; count: number } | { ok: false; brokenAtSeq: number }>`;
-  - `type AuditAction = "auth.login" | "auth.logout" | "auth.mfa_enrolled" | "auth.mfa_failed" | "auth.locked" | "pii.reveal" | "export.create" | "record.update" | "doc.view" | "entitlement.denied" | "license.installed" | "location.created" | "membership.changed"` (later plans extend it).
-- Hashing:
-  - hash = `sha256(prev_hash + canonicalJSON({seq, at, actor_user_id, location_id, request_id, action, target, meta}))`;
-  - the first `prev_hash` is `"genesis:" + dealerId`;
-  - appends are serialized with `pg_advisory_xact_lock(hashtext(dealer_id::text))`;
-  - `meta` is rejected if any key, at any depth, satisfies `isSensitiveKey` (from `@dms/core`).
+  - `type TablePrivilege = "SELECT" | "INSERT" | "UPDATE" | "DELETE"`;
+  - `registerTenantTable(table, sample, opts: { app: TablePrivilege[] })` and `registerLocationTable(…)`. `app` is **required**, so least privilege is never implicit. `ALL_TABLE_PRIVILEGES` is the explicit full set; `data_keys` declares `["SELECT", "INSERT", "UPDATE"]`;
+  - `ROOT_TABLE_PRIVILEGES` for `dealers`;
+  - `tenantRlsSql(table, column?, opts?: { grants?: Partial<Record<"dms_app" | "dms_worker", TablePrivilege[]>> })`, which emits explicit GRANTs after the policy;
+  - `checkCatalog(…).privilegeMismatches`. For every relation in `app`, `dms_app`'s actual privileges must **equal** what was declared:
+    - it checks the role by name, whatever role the session runs as;
+    - it covers all seven table privileges (including TRUNCATE, REFERENCES and TRIGGER), column-level grants, PUBLIC grants and memberships;
+    - undeclared relations (sequences and views included) and declared relations that are missing are reported too;
+  - `log` and `logger` are the only log path in `packages/*/src` and `apps/*/src`. A hygiene test bans `console.*` there.
 
-- [ ] **Step 1: Write failing tests**: `chain verifies after 3 appends`; `app role cannot update or delete`; `app role cannot truncate`; `tampering detected at seq 2`; `concurrent appends keep a gapless seq` (20 parallel appends); `meta with key ssn|dl|dob is rejected`; `meta allows deadline and middleName`.
-- [ ] **Step 2: Run**. Expected: FAIL.
-- [ ] **Step 3: Implement**; register `audit_events` in the leak suite.
-- [ ] **Step 4: Run**. Expected: PASS.
-- [ ] **Step 5: Commit** `git commit -m "feat(db): append-only hash-chained audit log"`
+- [ ] **Step 1: Write the failing tests:**
+  - `postgres image is 16.16 or later and every image is pinned by digest` (hygiene);
+  - `log calls never format values into the message` (hygiene: no template literal or `%s`/`%o` as the first argument of `log.*`/`logger.*`/`console.*` outside tests);
+  - `app role gets no privileges on a new table by default` (catalog self-test on the migrated template);
+  - `app privileges equal each table's declaration` (`privilegeMismatches` empty);
+  - `catalog flags a privilege the table did not declare` (self-test);
+  - `catalog flags truncate, column-level and undeclared-relation grants` (self-test, run from an owner session);
+  - `library and app source never use console` (hygiene);
+  - the dependency audit runs in CI over all dependencies (`pnpm audit --audit-level moderate`), not just production ones. It's a CI step rather than a unit test, so tests never need the network.
+- [ ] **Step 2: Run** `pnpm verify`. Expected: FAIL.
+- [ ] **Step 3: Implement** the files above; run `pnpm dev:up` (it pulls the new image) and `pnpm db:migrate`.
+- [ ] **Step 4: Run** `pnpm verify && pnpm --filter @dms/db db:check`. Expected: PASS. Run the security review.
+- [ ] **Step 5:** Owner review, then commit `git commit -m "chore: harden tasks 1-6 (postgres 16.16, least-privilege grants, audit, log hygiene)"`.
 
-### Task 8: Hardened Hono API with verified dealer context
+### Task 7: Dealer listing under forced RLS (lister role)
 
 **Files:**
-- Create: `apps/api/src/{app,server,client}.ts`, `apps/api/src/middleware/{request-id,security-headers,error-handler,rate-limit,dealer-context}.ts`, `apps/api/src/routes/health.ts`, `apps/api/test/{dealer-context,hardening}.test.ts`
+- Create: `docker/postgres/init/02-roles.sql`. It must be **idempotent** (`DO $$ … IF NOT EXISTS … $$`) and creates `dms_lister NOLOGIN NOINHERIT BYPASSRLS`, then runs `GRANT dms_lister TO dms_owner WITH INHERIT FALSE, SET TRUE`. Tasks 11 and 17 add their login roles here. Each one gets `GRANT CONNECT ON DATABASE dms`, and its password comes from `\getenv`. Its env var is added to the `postgres` service in `docker/compose.dev.yml`, and `02-roles.sql` stops with a clear error if the variable is unset.
+- Create: `scripts/lib/compose.sh`. It holds the `compose()` wrapper (`docker compose --env-file "$ROOT/.env" -f docker/compose.dev.yml …`), moved out of `scripts/dev.sh` so every script uses the repo's compose file. Then create `scripts/db-bootstrap.sh`, which runs `compose exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d dms -f /docker-entrypoint-initdb.d/02-roles.sql` and never prints secrets. Modify `scripts/dev.sh` so `up` calls it after Postgres is healthy.
+- Create a migration with `pnpm db:generate --custom --name dealer_listing`. It contains:
+  - `GRANT USAGE ON SCHEMA app` and `GRANT SELECT ON app.dealers, app.memberships` to `dms_lister`;
+  - the functions `app.list_dealer_ids() RETURNS SETOF uuid` and `app.dealers_for_user(p_user uuid) RETURNS TABLE(dealer_id uuid, membership_id uuid, role app.membership_role)` (active memberships only). Both are `LANGUAGE sql STABLE SECURITY DEFINER SET search_path = app, pg_temp`;
+  - `GRANT CREATE ON SCHEMA app TO dms_lister`, then `ALTER FUNCTION … OWNER TO dms_lister`, then `REVOKE CREATE ON SCHEMA app FROM dms_lister`. Postgres requires the new owner to have CREATE on the schema when ownership changes, and ownership persists after the revoke;
+  - `REVOKE EXECUTE … FROM PUBLIC`;
+  - `GRANT EXECUTE ON FUNCTION app.dealers_for_user TO dms_app`. `list_dealer_ids` gets no grant here; Task 17 grants it to `dms_worker`.
+- Create `packages/db/src/dealers.ts`. Modify `packages/db/src/catalog.ts`, `packages/db/src/index.ts`, and `packages/db/test/helpers/global-setup.ts`; the last one must fail with a clear message if `dms_lister` is missing ("run scripts/db-bootstrap.sh").
+- Test: `packages/db/test/dealer-listing.test.ts`.
+
+**Interfaces:**
+- Consumes: `getAppDb` (internal), `isUuid`, `DbError`.
+- Produces:
+  - `dealersForUser(userId: string): Promise<{ dealerId: string; membershipId: string; role: Role }[]>`. It calls `app.dealers_for_user` on the app pool, outside `withDealer`, and rejects non-UUID ids before any SQL. The only caller is a handler holding a verified session's user id.
+  - `SECURITY_DEFINER_ALLOWLIST = ["list_dealer_ids", "dealers_for_user"]`.
+  - `checkCatalog` reports:
+    - `definerProblems`: a function not owned by `dms_lister`, a missing pinned `search_path`, or PUBLIC EXECUTE;
+    - in `roleProblems`: `dms_lister` members other than `dms_owner` (INHERIT false).
+
+- [ ] **Step 1: Write the failing tests:**
+  - `app cannot list all dealers`: `select app.list_dealer_ids()` as `dms_app` rejects with 42501.
+  - `dealers_for_user returns only that user's active memberships`: a user in A and B, disabled in B, gets `[A]`.
+  - `lister functions return no row data`: the result columns are exactly `dealer_id`, `membership_id` and `role`.
+  - `public cannot execute lister functions`: `has_function_privilege('public', …, 'EXECUTE')` is false.
+  - `dms_lister cannot log in and its only member is dms_owner without INHERIT`.
+  - `catalog rejects a definer function without pinned search_path`: a self-test with a probe function.
+  - `dealersForUser rejects a non-uuid`.
+- [ ] **Step 2: Run** `pnpm --filter @dms/db test dealer-listing`. Expected: FAIL.
+- [ ] **Step 3: Implement** the files above; run `scripts/db-bootstrap.sh` and `pnpm db:migrate`.
+- [ ] **Step 4: Run** `pnpm verify`. Expected: PASS.
+- [ ] **Step 5:** Summarize the diff for the owner and **wait for approval**, then commit `git commit -m "feat(db): dealer listing functions under forced RLS"`.
+
+### Task 8: Hash-chained audit log
+
+**Files:**
+- Create:
+  - `packages/db/src/schema/audit.ts`: `audit_events(dealer_id, id, seq bigint, at, actor_user_id, location_id null, request_id, action, target, meta jsonb, prev_hash, hash)`, unique `(dealer_id, seq)`;
+  - a migration from `pnpm db:generate --name audit`, with `tenantRlsSql("audit_events")` appended, plus `REVOKE UPDATE, DELETE, TRUNCATE ON app.audit_events FROM dms_app` and a trigger that raises `DMS02` on UPDATE or DELETE;
+  - `packages/db/src/audit.ts` and `packages/db/test/audit.test.ts`;
+  - `packages/core/src/canonical-json.ts` and `packages/core/test/canonical-json.test.ts`.
+- Modify: `packages/db/src/tenant-tables.ts` (register `audit_events`), and `packages/db/src/errors.ts` (`DMS02`: "change rejected by the audit log guard").
+
+**Interfaces:**
+- Consumes: `withDealer`, `AppTx`, `isSensitiveKey`, `Clock`/`SystemClock`.
+- Produces:
+  - `canonicalJson(value: unknown): string`: sorted keys, no whitespace; throws on `undefined`, functions and non-finite numbers.
+  - `appendAudit(tx: AppTx, e: { actorUserId: string | null; locationId?: string; requestId?: string; action: AuditAction; target: string; meta?: Record<string, unknown> }, clock: Clock = SystemClock): Promise<void>`.
+  - `verifyAuditChain(dealerId: string): Promise<{ ok: true; count: number } | { ok: false; brokenAtSeq: number }>`. It runs under `withDealer`.
+  - `type AuditAction`, as in v5.
+- Hashing:
+  - hash = `sha256(prev_hash + canonicalJson({seq, at, actor_user_id, location_id, request_id, action, target, meta}))`;
+  - the first `prev_hash` is `"genesis:" + dealerId`;
+  - appends are serialized with `pg_advisory_xact_lock(hashtextextended('dms:audit|' || dealer_id, 0))`;
+  - `meta` is rejected if any key, at any depth, satisfies `isSensitiveKey`.
+
+- [ ] **Step 1: Write the failing tests**:
+  - `chain verifies after 3 appends`;
+  - `app role cannot update or delete` (`DbError`, `rlsViolation` false);
+  - `app role cannot truncate`;
+  - `tampering detected at seq 2` (the owner edits a row with the trigger disabled inside a test transaction);
+  - `concurrent appends keep a gapless seq` (20 parallel appends on a second app connection via `openAppDb`);
+  - `meta with key ssn|dl|dob is rejected`;
+  - `meta allows deadline and middleName`;
+  - `canonicalJson ignores key order`;
+  - `audit at comes from the injected clock`.
+- [ ] **Step 2: Run** `pnpm --filter @dms/db --filter @dms/core test`. Expected: FAIL.
+- [ ] **Step 3: Implement**. The leak suite picks up `audit_events` automatically: its UPDATE and DELETE checks see the missing privileges and expect a flat denial.
+- [ ] **Step 4: Run** `pnpm verify`. Expected: PASS.
+- [ ] **Step 5:** Owner review, then commit `git commit -m "feat(db): append-only hash-chained audit log"`.
+
+### Task 9: Hardened Hono API with verified dealer context
+
+**Files:**
+- Create:
+  - `apps/api/src/{app,server,client}.ts`;
+  - `apps/api/src/middleware/{request-id,security-headers,error-handler,rate-limit,dealer-context}.ts`;
+  - `apps/api/src/routes/health.ts`;
+  - `apps/api/test/{dealer-context,hardening,rate-limit}.test.ts`;
+  - `apps/api/vitest.config.ts` (`dbTestConfig("api")`).
+- Dependencies: `hono@4.13.23`, `@hono/node-server@2.1.11`.
 
 **Interfaces:**
 - Consumes: `withDealer`, `memberships`, `@dms/core` errors and logger, `@dms/config`.
 - Produces:
-  - `createApp(deps: { config; clock; logger; db }): Hono`.
-  - `c.get("requestId")`; `c.get("dealer")` = `{ dealerId: string; membershipId: string; role: Role }`, from header `X-Dealer-Id` verified against the user's active memberships.
-  - `export type AppType` and an `hc<AppType>` client.
-  - `GET /health` → `{ status: "ok" }`; `GET /ready` → checks the DB and S3.
+  - `createApp(deps: { config; clock; logger; db }): Hono`, with routes **chained** so `export type AppType` works for `hc<AppType>`;
+  - `c.get("requestId")`: a server-generated UUIDv7. A client-sent `X-Request-Id` is **ignored**;
+  - `c.get("dealer") = { dealerId, membershipId, role }`, from `X-Dealer-Id`, verified by reading the membership **inside** `withDealer(X)`. That works under RLS without the lister role;
+  - `GET /health` → `{ status: "ok" }`; `GET /ready` → DB and S3 checks, plus `checkCatalog(appDb)`. A non-empty report returns 503 and logs only the problem names. Startup also runs it once and refuses to serve on failure;
+  - `createRateLimiter({ capacity: number; refillPerSec: number; clock: Clock; key: (c) => string })`: an in-memory token bucket that returns 429 `rate_limited`. There is no third-party limiter.
 - Hardening:
-  - Hono `secureHeaders` (CSP `default-src 'self'`, `frame-ancestors 'none'`);
+  - `secureHeaders` with explicit `contentSecurityPolicy: { defaultSrc: ["'self'"], frameAncestors: ["'none'"] }`;
   - CORS allowlist = `DMS_WEB_ORIGIN`;
-  - body limit 1 MB (uploads use presigned URLs later);
-  - rate limiter (in-memory token bucket keyed by IP+route; Postgres-backed in Phase 3) applied to `/api/auth/*`;
-  - error handler maps `AppError` → envelope, otherwise 500 `internal_error`;
+  - `bodyLimit(1 MB)`, whose `onError` returns the envelope `413 payload_too_large`;
+  - the error handler maps `AppError`, `DbError` (as 500 `internal_error`, logged by sqlState only) and anything else (500, no stack);
+  - DB queries are capped by the role-level `statement_timeout = 15s`. Hono's `timeout` doesn't cancel queries, so it isn't used;
   - the logger records method, route, status, ms and requestId, never bodies.
 
-- [ ] **Step 1: Write failing tests**: `GET /health 200`; `dealer route without X-Dealer-Id → 400 dealer_required`; `non-member dealer → 403`; `disabled membership → 403`; `dealer switch does not leak` (a user in A and B; an A request then a B request on one app instance; the second response contains only B rows); `unknown error returns 500 with requestId and no stack`; `response has security headers`; `oversized body → 413`; `disallowed origin gets no CORS headers`.
-- [ ] **Step 2: Run**. Expected: FAIL.
-- [ ] **Step 3: Implement**. Every dealer-scoped handler runs inside `withDealer`. Use a test-only session stub until Task 10.
-- [ ] **Step 4: Run**. Expected: PASS.
-- [ ] **Step 5: Commit** `git commit -m "feat(api): hardened hono app with verified dealer context"`
+- [ ] **Step 1: Write the failing tests:**
+  - `GET /health 200`;
+  - `dealer route without X-Dealer-Id → 400 dealer_required`;
+  - `non-member dealer → 403`;
+  - `disabled membership → 403`;
+  - `dealer switch does not leak`;
+  - `unknown error returns 500 with requestId and no stack`;
+  - `response has security headers` (CSP included);
+  - `oversized body → 413 envelope`;
+  - `disallowed origin gets no CORS headers`;
+  - `client X-Request-Id is ignored`;
+  - `rate limiter blocks then refills on the injected clock`;
+  - `ready returns 503 when the catalog check fails`.
 
-### Task 9: Location context and API location leak suite
+  Use a test-only session stub until Task 11.
+- [ ] **Step 2: Run** `pnpm --filter api test`. Expected: FAIL.
+- [ ] **Step 3: Implement**. Every dealer-scoped handler runs inside `withDealer`.
+- [ ] **Step 4: Run** `pnpm verify`. Expected: PASS.
+- [ ] **Step 5:** Owner review, then commit `git commit -m "feat(api): hardened hono app with verified dealer context"`.
+
+### Task 10: Location context and API location leak suite
 
 **Files:**
-- Create: `apps/api/src/middleware/location-context.ts`, `apps/api/src/scope.ts`, `packages/db/src/schema/license-documents.ts` (`license_documents(dealer_id, id, location_id null, kind enum('dmv_license','bond','sellers_permit','business_license','zoning_letter','lease','fbns','other'), number, issued_on date, expires_on date, file_key, created_at)`), migration `0004_license_documents.sql`, `apps/api/src/routes/license-documents.ts` (list/create/get), `apps/api/test/location-scope.test.ts`, `apps/api/test/location-suite.test.ts`
+- Create:
+  - `apps/api/src/middleware/location-context.ts` and `apps/api/src/scope.ts`;
+  - `packages/db/src/schema/license-documents.ts`: `license_documents(dealer_id, id, location_id null, kind enum('dmv_license','bond','sellers_permit','business_license','zoning_letter','lease','fbns','other'), number, issued_on date, expires_on date, file_key, created_at)`;
+  - a migration from `pnpm db:generate --name license_documents`, with `tenantRlsSql` appended;
+  - `apps/api/src/routes/license-documents.ts` (list/create/get);
+  - `apps/api/test/location-scope.test.ts` and `apps/api/test/location-suite.test.ts`.
 
-**Interfaces:**
-- Consumes: Task 8 dealer context; `registerLocationTable`, `listLocationTables`.
-- Produces:
-  - `requireLocation()`: reads `X-Location-Id` and returns 403 `location_forbidden` unless the role is `owner`/`auditor` or the membership lists that location. Sets `c.get("location") = { locationId }`.
-  - `allowedLocationIds(c): Promise<string[] | "all">`.
-  - `scopeToLocations(table, ids)`: the Drizzle `where` fragment used by every location-scoped query. Dealer-level rows with `location_id null` are visible to all members.
-  - `auditor` is read-only: any non-GET returns 403 `read_only_role`.
+**Interfaces:** unchanged from v5:
+- `requireLocation()`;
+- `allowedLocationIds(c): Promise<string[] | "all">`;
+- `scopeToLocations(table, ids)`;
+- `auditor` is read-only (403 `read_only_role`).
 
-- [ ] **Step 1: Write failing tests**: `sales at A cannot read B by id` (GET `/license-documents/:idB` with `X-Location-Id: A` → 404; with `X-Location-Id: B` → 403); `sales list shows only A rows`; `owner sees A and B`; `create with location B by sales at A → 403`; `auditor cannot write`. `location-suite.test.ts` iterates `listLocationTables()` and, for each table with a list route, asserts that sales at A never receives a B row (tables without routes yet are skipped and listed in the output).
+`listLocationTables()` throws if the registry is empty.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `sales at A cannot read B by id` (`X-Location-Id: A` → 404; `X-Location-Id: B` → 403);
+  - `sales list shows only A rows`;
+  - `owner sees A and B`;
+  - `create with location B by sales at A → 403`;
+  - `auditor cannot write`.
+
+  `location-suite.test.ts` iterates `listLocationTables()`. For every table with a list route, sales at A never receives a B row. Tables without routes are listed as skipped.
 - [ ] **Step 2: Run**. Expected: FAIL.
 - [ ] **Step 3: Implement**; register `license_documents` via `registerLocationTable`.
-- [ ] **Step 4: Run**. Expected: PASS.
-- [ ] **Step 5: Commit** `git commit -m "feat(api): location context, scoping and license documents"`
+- [ ] **Step 4: Run** `pnpm verify`. Expected: PASS.
+- [ ] **Step 5:** Owner review, then commit `git commit -m "feat(api): location context, scoping and license documents"`.
 
-### Task 10: Login with mandatory MFA, step-up and roles
+### Task 11: Login with mandatory MFA, step-up and roles (Better Auth)
 
 **Files:**
-- Create: `apps/api/src/auth.ts`, `apps/api/src/middleware/{require-mfa,require-recent-mfa,require-role}.ts`, migration `0005_auth.sql`, `apps/api/test/auth.test.ts`
-- `auth.ts` uses Better Auth with:
-  - email + password (min 12, max 128 characters);
-  - `twoFactor` TOTP with 10 one-time recovery codes, stored hashed;
-  - `passkey`;
-  - cookie sessions for web, `trustedOrigins = [DMS_WEB_ORIGIN]`;
-  - bearer tokens enabled for future native apps.
-- Create: `apps/api/src/auth/{lockout,session-policy}.ts`, `docs/adr/0004-auth-session-policy.md`
-- Modify: `apps/api/src/app.ts` (mount `/api/auth/*`, remove the Task 8 stub)
-- **Custom code, not configuration.** Better Auth doesn't provide two of the required rules as settings:
-  - **TOTP lockout:** `auth_failures(user_id, kind, count, window_start, locked_until)`, updated from a Better Auth `hooks.after` on the TOTP-verify endpoint. 5 failures in 15 min → locked 15 min → 429.
-  - **Idle + absolute session limits:** `requireSession` checks `last_seen_at` (Better Auth session `additionalFields`, updated at most once a minute) for 30-min idle, and `created_at` for the 12-h absolute cap.
-  - First check the current Better Auth docs. Where a built-in option exactly fits (`rateLimit` for sign-in, `session.expiresIn`), use it. Record which parts are custom in ADR 0004.
+- Dependencies: `better-auth@1.7.29`, `@better-auth/drizzle-adapter@1.7.29`, `@better-auth/passkey@1.7.29`. Never pin below 1.7.7 (GHSA-44jh-23m7-hpcf, GHSA-965c-763c-88jm).
+- Modify:
+  - `docker/postgres/init/02-roles.sql`: add `dms_auth LOGIN NOBYPASSRLS NOCREATEDB` (password from `DMS_AUTH_PASSWORD`);
+  - `.env.example` (append with `printf … >> .env.example`): `DMS_AUTH_PASSWORD=`, `DATABASE_URL_AUTH=postgres://dms_auth:__DMS_AUTH_PASSWORD__@127.0.0.1:5432/dms`, `DMS_AUTH_SECRET=`;
+  - `scripts/gen-env.sh`: fill the two new secrets;
+  - `packages/config`: `DATABASE_URL_AUTH`, and `DMS_AUTH_SECRET` (≥ 32 bytes).
+- Create:
+  - `packages/db/src/schema/auth.ts`:
+    - columns added to `users`: `name`, `email_verified`, `image`, `updated_at`, `two_factor_enabled`;
+    - new tables `session` (plus the `mfa_verified_at` column), `account`, `verification`, `two_factor`, `passkey`, and `auth_failures(subject_hash, kind, count, window_start, locked_until)`. `subject_hash` is an HMAC-SHA256 of the normalized email, keyed by `DMS_AUTH_SECRET`, so unknown emails are counted and lock exactly like real ones;
+    - a port of `pnpm dlx auth@1.7.29 generate` output, using snake_case columns.
+  - A migration from `pnpm db:generate --name auth`, with these grants appended. Default privileges from `01-roles.sql` give `dms_app` (and later `dms_worker`) full DML on every new table, so the migration **revokes first**:
+    - `REVOKE ALL ON app.session, app.account, app.verification, app.two_factor, app.passkey, app.auth_failures FROM dms_app` (and `dms_worker` if it exists);
+    - `REVOKE INSERT ON app.users FROM dms_app`;
+    - `GRANT SELECT ON app.session TO dms_app`;
+    - `dms_auth`: `GRANT USAGE ON SCHEMA app`, full DML on the six auth tables, and SELECT, INSERT and UPDATE on `users`. No grant on any tenant table.
+  - `apps/api/src/auth/{config,hooks,session-policy,lockout}.ts`;
+  - `apps/api/src/middleware/{require-session,require-mfa,require-recent-mfa,require-role}.ts`;
+  - `apps/api/test/auth.test.ts` and `docs/adr/0007-auth-session-policy.md`.
+- Modify:
+  - `packages/db/src/registry.ts`: `GLOBAL_TABLES` gains the six auth tables, and `GLOBAL_TABLE_PRIVILEGES` is keyed by role (`dms_app`, `dms_auth`);
+  - `packages/db/test/helpers/seed.ts`: `seedUser` creates a credential account through `dms_auth`, and `enrollTotp(userId)` returns the secret for tests;
+  - `packages/db/test/helpers/setup-worker.ts`: `GRANT CONNECT` on each per-worker test database to `dms_auth`;
+  - `apps/api/src/app.ts`: mount `app.all("/api/auth/*", (c) => auth.handler(c.req.raw))` after CORS, and remove the Task 9 stub.
+- Better Auth settings (`config.ts`):
+  - `database: drizzleAdapter(authDb, { provider: "pg", schema })`, where `authDb` is a pool on `DATABASE_URL_AUTH`;
+  - `advanced.database.generateId: () => newId()`;
+  - `emailAndPassword: { enabled: true, disableSignUp: true, minPasswordLength: 12, maxPasswordLength: 128 }`;
+  - `session: { expiresIn: 1800, updateAge: 60, additionalFields: { mfaVerifiedAt } }`, giving a 30-minute sliding idle limit;
+  - `trustedOrigins: [DMS_WEB_ORIGIN]`;
+  - `rateLimit: { enabled: true, storage: "memory" }`;
+  - plugins:
+    - `twoFactor({ issuer: brand.name, backupCodeOptions: { amount: 10, storeBackupCodes: "encrypted" }, accountLockout: { enabled: true, maxFailedAttempts: 5, durationSeconds: 900 } })`;
+    - `passkey({ rpName: brand.name, rpID, origin: DMS_WEB_ORIGIN, authenticatorSelection: { userVerification: "required" } })`;
+    - `bearer({ requireSignature: true })`;
+    - `haveIBeenPwned()` when not testing.
+- Custom code (Better Auth doesn't provide these):
+  - `hooks.after` sets `session.mfa_verified_at` (from the `Clock`) after a TOTP, backup-code or passkey sign-in.
+  - `hooks.before` rejects `trustDevice: true` with 400 `trust_device_disabled`.
+  - `requireSession` uses the injected `Clock` for two checks:
+    - a **12-hour absolute** limit from `session.created_at`;
+    - a **30-minute idle** limit from `session.updated_at`, which Better Auth refreshes every 60 s.
+
+    Better Auth's own `expiresIn` uses system time, so it is only a second line of defense (ADR 0007).
+  - `requireMfa`: 403 `mfa_required` unless the session's `mfa_verified_at` is not null. It is set only after a TOTP or backup-code check, a passkey sign-in with user verification, or completed TOTP enrollment. A user with no MFA method can only reach the enrollment routes. Only `/api/auth/*`, `/health` and `/ready` skip it.
+  - `requireRecentMfa(600_000)`: 403 `step_up_required`.
+  - Password lockout in `auth_failures`, keyed by `subject_hash`: 5 wrong passwords in 15 minutes lock the account for 15 minutes (429). Unknown emails take the same path, so the status, body and timing class are identical.
+  - Audit `auth.login`, `auth.logout`, `auth.mfa_enrolled`, `auth.mfa_failed` and `auth.locked`, written under each dealer returned by `dealersForUser`.
 
 **Interfaces:**
 - Produces:
-  - `requireMfa()`: 403 `{ error: "mfa_required" }` unless a second factor was completed this session.
-  - `requireRecentMfa(maxAgeMs = 600_000)`: 403 `{ error: "step_up_required" }`.
-  - `requireRole(...roles: Role[])`: 403 `{ error: "forbidden" }`.
-  - Sessions: absolute 12 h, idle 30 min.
-  - Audit events: `auth.login`, `auth.logout`, `auth.mfa_enrolled`, `auth.mfa_failed`, `auth.locked`.
+  - `requireSession()`, `requireMfa()`, `requireRecentMfa(maxAgeMs = 600_000)` and `requireRole(...roles: Role[])`;
+  - `c.get("user") = { id, email }` and `c.get("session") = { id, mfaVerifiedAt: Date | null, createdAt: Date }`;
+  - `seedUser(dealerId, role, locationIds, opts?: { totp?: boolean; password?: string })`, which returns `{ userId, membershipId, email, password, totpSecret? }`.
 
-- [ ] **Step 1: Write failing tests**: `unauthenticated → 401`; `api rejects non-MFA session` (signed in, no second factor, direct call to a dealer route → 403 `mfa_required`); `TOTP-verified session passes`; `recovery code works once`; `sales blocked from requireRole("owner","fi")`; `5 failed TOTP codes lock 15 minutes → 429` (plan's security default); `login with unknown email takes same path as wrong password` (same status and body); `idle session expires after 30 min` (FixedClock); `step-up required after 10 min`; `bearer token from a TOTP-verified login works for API calls`; `password under 12 chars rejected`.
-- [ ] **Step 2: Run**. Expected: FAIL.
-- [ ] **Step 3: Implement**. Cookies are `httpOnly`, `secure` in production, `SameSite=Lax`. Only auth, MFA enrollment and health skip `requireMfa`.
-- [ ] **Step 4: Run**. Expected: PASS.
-- [ ] **Step 5: Commit** `git commit -m "feat(auth): mandatory MFA, step-up, roles, cookie and bearer sessions"`
+- [ ] **Step 1: Write the failing tests:**
+  - `unauthenticated → 401`;
+  - `api rejects non-MFA session`;
+  - `TOTP-verified session passes`;
+  - `recovery code works once`;
+  - `sales blocked from requireRole("owner","fi")`;
+  - `5 failed TOTP codes lock 15 minutes → 429` (sign-in and step-up);
+  - `5 wrong passwords lock 15 minutes → 429`;
+  - `login with unknown email takes same path as wrong password`;
+  - `idle session expires after 30 min` (via `requireSession` and `FixedClock`);
+  - `passkey-only user with user verification passes requireMfa`;
+  - `unknown email also returns 429 after 5 failures`;
+  - `absolute session limit 12h`;
+  - `step-up required after 10 min`;
+  - `bearer token from a TOTP-verified login works for API calls`;
+  - `password under 12 chars rejected`;
+  - `public sign-up is disabled`;
+  - `trust-device cannot skip MFA`;
+  - `passkey config requires user verification`;
+  - `backup codes are not stored in plaintext`;
+  - `auth role cannot read tenant tables`;
+  - `app role cannot read account or two_factor`;
+  - `auth.login is audited per dealer`.
+- [ ] **Step 2: Run** `pnpm --filter api test auth`. Expected: FAIL.
+- [ ] **Step 3: Implement**. First check the Better Auth 1.7.29 docs for each setting named above, and record any difference in ADR 0007, together with the backup-code decision (encrypted, not hashed; owner decision 2026-12-01).
+- [ ] **Step 4: Run** `pnpm verify`. Expected: PASS. Run the security review.
+- [ ] **Step 5:** Owner review, then commit `git commit -m "feat(auth): mandatory MFA, step-up, roles, cookie and bearer sessions"`.
 
-### Task 11: Signed license keys, entitlements and the `ee/` locations capability
+### Task 12: Signed license keys, entitlements and the `ee/` locations capability
 
 **Files:**
-- Create: `packages/entitlements/src/{catalog,plans,license,check,index}.ts`, `packages/entitlements/plans.yaml`, `packages/entitlements/keys/public.pem` (placeholder dev public key; the production key is added at release), `packages/entitlements/test/{license,check,plans}.test.ts`, `packages/entitlements/test/helpers/keys.ts` (throwaway Ed25519 pair)
+- Create:
+  - `packages/entitlements/src/{catalog,plans,license,check,index}.ts`;
+  - `packages/entitlements/plans.yaml`;
+  - `packages/entitlements/keys/public.pem`, a placeholder dev public key (the production key is added at release);
+  - `packages/entitlements/test/{license,check,plans}.test.ts`;
+  - `packages/entitlements/test/helpers/keys.ts`, a throwaway Ed25519 pair.
 - `plans.yaml` (working draft, values from spec §5.8):
   - `community`: all `core.*`, `maxLocations: 1`, $0;
   - `hosted_core`: $49/mo;
@@ -442,150 +676,255 @@ it("suite variants normalize equal", () => {
   - `extra_location`: $25/mo;
   - annual discount 17%;
   - prices in cents.
-- Create: `packages/ee/src/locations.ts` (header `// SPDX-License-Identifier: LicenseRef-DMS-Commercial`), `packages/ee/src/index.ts`, `packages/ee/CLAUDE.md` (already present)
-- Create: `apps/api/src/middleware/require-feature.ts`, `apps/api/src/routes/{locations,license,entitlements}.ts`, `apps/api/test/entitlements.test.ts`
-- Create: `packages/db/src/schema/licenses.ts` (`dealer_licenses(dealer_id, id, token text, license_id, plan, expires_at, installed_at, installed_by)`), migration `0006_licenses.sql`
+- Create:
+  - `packages/ee/src/locations.ts` (header `// SPDX-License-Identifier: LicenseRef-DMS-Commercial`) and `packages/ee/src/index.ts`;
+  - `apps/api/src/middleware/require-feature.ts`, `apps/api/src/routes/{locations,license,entitlements}.ts` and `apps/api/test/entitlements.test.ts`;
+  - `packages/db/src/schema/licenses.ts` (`dealer_licenses(dealer_id, id, token text, license_id, plan, expires_at, installed_at, installed_by)`), and a migration from `pnpm db:generate --name licenses`, with `tenantRlsSql` appended.
 
-**Interfaces:**
-- Produces:
-  - `type Feature = "core.compliance" | "core.security" | "core.first_location" | "core.export" | "ee.additional_locations" | "ee.bhph" | "ee.crm_automation" | "ee.accounting_sync" | "ee.dashboards" | "ee.sso" | "ee.custom_roles" | "ee.white_label" | "ee.partner_connectors"`.
-  - `type LicensePayload = { v: 1; licenseId: string; subject: { dealerId?: string; install?: string }; plan: "community" | "pro" | "promotion"; features: Feature[]; extraLocations: number; issuedAt: string; expiresAt: string }`.
-  - `verifyLicense(token: string, publicKeyPem: string, now: Date, expect?: { dealerId?: string; install?: string }): { ok: true; payload: LicensePayload } | { ok: false; reason: "bad_signature" | "expired" | "malformed" | "wrong_subject" }`.
-    - Returns `wrong_subject` when `expect` names a dealer or install that differs from `payload.subject`.
-    - `resolveEntitlements` always passes `{ dealerId }`.
-    - Token format: `base64url(payload).base64url(ed25519Signature)`.
-  - `resolveEntitlements(input: { token: string | null; dealerId: string; now: Date }): { features: Set<Feature>; maxLocations: number; plan: string; expiresAt: string | null; daysLeft: number | null }`. Returns Community when there is no token, or it is invalid or expired; `core.*` is always present.
-  - `requireFeature(f: Feature)`: 402 `{ error: "upgrade_required", feature }` + audit `entitlement.denied`.
-  - `GET /entitlements`: the current plan, features, maxLocations and daysLeft (used by the web banner).
-  - `POST /locations` (owner): creates the first location in core. When the dealer already has ≥ 1 location, it delegates to `ee` `createAdditionalLocation(...)`, which requires `ee.additional_locations` and `count < maxLocations`.
-  - `POST /license` (owner, `requireRecentMfa`): installs a token after `verifyLicense`; audit `license.installed`.
+**Interfaces:** unchanged from v5:
+- `type Feature`, `type LicensePayload`;
+- `verifyLicense(token, publicKeyPem, now, expect?)` (token format `base64url(payload).base64url(ed25519Signature)`);
+- `resolveEntitlements({ token, dealerId, now })`;
+- `requireFeature(f)` → 402 `upgrade_required`, plus audit `entitlement.denied`;
+- `GET /entitlements`;
+- `POST /locations` (owner; core creates the first location and delegates to `ee` `createAdditionalLocation(...)` after that);
+- `POST /license` (owner, `requireRecentMfa`; audit `license.installed`).
 
-- [ ] **Step 1: Write failing tests**
-```ts
-it("valid signed key verifies", () => { expect(verifyLicense(sign(payload), pub, now).ok).toBe(true); });
-it("tampered payload fails", () => { expect(verifyLicense(tamper(sign(payload)), pub, now)).toEqual({ ok: false, reason: "bad_signature" }); });
-it("key for another dealer is rejected", () => { expect(verifyLicense(sign({ ...payload, subject: { dealerId: B } }), pub, now, { dealerId: A }).ok).toBe(false); });
-it("expired promotion key falls back to Community", () => {
-  const e = resolveEntitlements({ token: sign({ ...promo, expiresAt: "2026-01-01T00:00:00Z" }), dealerId, now });
-  expect(e.plan).toBe("community"); expect(e.maxLocations).toBe(1);
-});
-it("core features present with no key", () => { expect([...resolveEntitlements({ token: null, dealerId, now }).features]).toEqual(expect.arrayContaining(["core.compliance","core.security","core.first_location","core.export"])); });
-it("plans.yaml that removes a core feature is rejected", () => { expect(() => loadPlans(fixtureWithoutCoreExport)).toThrow(); });
-it("no signing code outside test helpers", () => { expect(grepSrc(/crypto\.sign\(|generateKeyPair/)).toEqual([]); });
-```
-  API tests: `first location created without any key`; `second location → 402 with no key, entitlement.denied audited`; `second location succeeds with promotion key`; `pro key with extraLocations: 1 allows 2 locations, blocks the 3rd`; `export route works with no key`; `after promotion expiry existing locations stay readable`.
+- [ ] **Step 1: Write the failing tests.** These are the v5 unit tests:
+  - `valid signed key verifies`;
+  - `tampered payload fails`;
+  - `key for another dealer is rejected`;
+  - `expired promotion key falls back to Community`;
+  - `core features present with no key`;
+  - `plans.yaml that removes a core feature is rejected`;
+  - `no signing code outside test helpers`.
+
+  And the API tests:
+  - `first location created without any key`;
+  - `second location → 402 with no key, entitlement.denied audited`;
+  - `second location succeeds with promotion key`;
+  - `pro key with extraLocations: 1 allows 2 locations, blocks the 3rd`;
+  - `export route works with no key`;
+  - `after promotion expiry existing locations stay readable`.
 - [ ] **Step 2: Run** `pnpm --filter @dms/entitlements test && pnpm --filter api test entitlements`. Expected: FAIL.
-- [ ] **Step 3: Implement** with Node `crypto` Ed25519: `generateKeyPairSync("ed25519")` only in test helpers, `crypto.verify(null, …)` in `license.ts`. Zod-validate the payload and `plans.yaml`. Register `dealer_licenses` in the leak suite.
-- [ ] **Step 4: Run**. Expected: PASS; coverage for `packages/entitlements` ≥ 95%.
-- [ ] **Step 5: Commit** `git commit -m "feat: signed license keys, entitlements and ee additional-locations capability"`
+- [ ] **Step 3: Implement** with Node `crypto` Ed25519: `generateKeyPairSync("ed25519")` only in test helpers, and `crypto.verify(null, …)` in `license.ts`. Zod-validate the payload and `plans.yaml`. Register `dealer_licenses`.
+- [ ] **Step 4: Run** `pnpm verify`. Expected: PASS, with `packages/entitlements` coverage ≥ 95%.
+- [ ] **Step 5:** Owner review, then commit `git commit -m "feat: signed license keys, entitlements and ee additional-locations capability"`.
 
-### Task 12: Customers with masked PII and logged reveal
+### Task 13: Customers with masked PII and logged reveal
 
 **Files:**
-- Create: `packages/db/src/schema/customers.ts` (`customers(dealer_id, id, first_name, last_name, phone, email, ssn_ct, ssn_bidx, dl_ct, dl_state char(2), dl_bidx, dob_ct, preferred_language enum('en','es','zh','tl','vi','ko') default 'en', created_at, updated_at)`; dealer-wide, not location-scoped), migration `0007_customers.sql`, `packages/contracts/src/customers.ts` (shared Zod schemas used by API and web), `apps/api/src/routes/customers.ts`, `apps/api/test/customers.test.ts`
+- Create:
+  - `packages/db/src/schema/customers.ts`: `customers(dealer_id, id, first_name, last_name, phone, email, ssn_ct, ssn_bidx, dl_ct, dl_state char(2), dl_bidx, dob_ct, preferred_language enum('en','es','zh','tl','vi','ko') default 'en', created_at, updated_at)`. It is dealer-wide, not location-scoped;
+  - a migration from `pnpm db:generate --name customers`, with `tenantRlsSql` appended;
+  - `packages/contracts/src/customers.ts`;
+  - `apps/api/src/routes/customers.ts` and `apps/api/test/customers.test.ts`.
 
 **Interfaces:**
-- Consumes: Task 6 crypto, `appendAudit`, `requireRole`, `requireRecentMfa`.
-- Produces:
-  - `POST /customers` (Zod: SSN `^\d{3}-?\d{2}-?\d{4}$`, DL `^[A-Z0-9]{5,15}$`, phone E.164);
-  - `GET /customers/:id` → masked (`"***-**-6789"`, `"*****4321"`, DOB as year only);
-  - `POST /customers/:id/reveal` (`owner`/`fi` + `requireRecentMfa`) → full values + `pii.reveal`, with `meta.fields` listing the revealed field names only;
-  - `GET /customers?ssn=` via blind index;
-  - `GET /customers?q=` (name/phone/email prefix, paginated: `limit` ≤ 100, cursor = UUIDv7).
+- Consumes:
+  - `withCustomerKey`, `encryptField` (AAD `{ dealerId, table: "customers", column: "<col>_ct", rowId }`) and `readField`;
+  - `getBlindIndexKey(tx, dealerId, "ssn" | "dl")` and `blindIndex`;
+  - `appendAudit`, `requireRole`, `requireRecentMfa`.
+- Produces: unchanged from v5. The routes are:
+  - `POST /customers`;
+  - masked `GET /customers/:id`;
+  - `POST /customers/:id/reveal` (`owner`/`fi` + step-up; audit `pii.reveal` with `meta.fields` as field names only);
+  - `GET /customers?ssn=` (blind index);
+  - `GET /customers?q=` (prefix search, `limit` ≤ 100, UUIDv7 cursor).
 
-- [ ] **Step 1: Write failing tests**: `sales sees masked SSN`; `fi reveal returns full SSN and audits`; `reveal needs recent MFA`; `sales reveal → 403, no audit row`; `lookup by SSN ignores dashes`; `shredded customer reads as destroyed` (200, `{ ssn: "destroyed" }`); `create customer logs no ssn` (capture logger output); `list is cursor-paginated and capped at 100`.
+- [ ] **Step 1: Write the failing tests:**
+  - `sales sees masked SSN`;
+  - `fi reveal returns full SSN and audits`;
+  - `reveal needs recent MFA`;
+  - `sales reveal → 403, no audit row`;
+  - `lookup by SSN ignores dashes`;
+  - `ssn and dl blind indexes use different column keys`;
+  - `shredded customer reads as destroyed` (200, `{ ssn: "destroyed" }`);
+  - `create customer logs no ssn`;
+  - `list is cursor-paginated and capped at 100`.
 - [ ] **Step 2: Run**. Expected: FAIL.
-- [ ] **Step 3: Implement**; register `customers` in the leak suite; never return or log `*_ct`.
-- [ ] **Step 4: Run**. Expected: PASS.
-- [ ] **Step 5: Commit** `git commit -m "feat: customers with encrypted PII, masking and audited reveal"`
+- [ ] **Step 3: Implement**. Register `customers`. Never return or log `*_ct`. The `*_bidx` values aren't removed by shredding: Plan 7's retention job clears them (ADR 0006).
+- [ ] **Step 4: Run** `pnpm verify`. Expected: PASS.
+- [ ] **Step 5:** Owner review, then commit `git commit -m "feat: customers with encrypted PII, masking and audited reveal"`.
 
-### Task 13: Fast, wrap-ready web shell with login, MFA, dealer and location switchers
-
-**Files:**
-- Create: `packages/platform/src/{index,web}.ts`, with `interface Platform`:
-  - `pickFile(accept: string[]): Promise<File | null>`
-  - `scanBarcode(): Promise<string | null>`
-  - `secureStore: { get(k: string): Promise<string | null>; set(k: string, v: string): Promise<void>; delete(k: string): Promise<void> }`
-  - `print(pdf: Blob): Promise<void>`
-  - `openExternal(url: string): Promise<void>`
-
-  Plus `packages/platform/test/web.test.ts`.
-- Create: `packages/i18n/src/{index,en,es}.ts` (typed keys; `t(key, vars)`; `es` falls back to `en` per key; `Intl` for numbers and dates), `packages/i18n/test/i18n.test.ts`
-- Create: `packages/ui/` (shadcn components, `brand.css` tokens, light and dark themes)
-- Create: `apps/web/`:
-  - Vite React 19, with TanStack Router file routes `__root`, `login`, `mfa`, `mfa/recovery`, `_app/index`, `_app/customers`, `_app/customers/$id`, `_app/settings/locations`, `_app/settings/license`;
-  - `apps/web/src/lib/api.ts` (typed `hc` client; sends `X-Dealer-Id` and `X-Location-Id`; maps the error envelope to toasts);
-  - `apps/web/src/lib/idle.ts` (30-min idle → lock screen);
-  - `apps/web/e2e/{login,locations,a11y}.spec.ts`, `playwright.config.ts`;
-  - `scripts/size-check.ts` and `apps/web/budgets.json`: gzip each built JS chunk with Node `zlib` and compare it to the budgets; adds the root script `pnpm size` and the CI size step.
-- Modify: `packages/brand/scripts/sync.ts`: render `icon-192.png`, `icon-512.png` and `apple-touch-icon.png` from `logo-mark.svg` with Playwright (headless Chromium screenshot; no image library), and add them to the manifest.
-- Modify: `biome.json` (`noRestrictedGlobals: ["navigator"]` everywhere except `packages/platform/**`)
-
-**Interfaces:**
-- Consumes: the `AppType` client; auth, customers, locations, license and entitlements routes; `@dms/brand`; `@dms/i18n`.
-- Produces:
-  - The app shell: sidebar with Inventory, Deals, Customers, Records, Settings; the brand logo from `@dms/brand`; a language toggle EN/ES.
-  - The dealer switcher (`X-Dealer-Id`) and the location switcher (`X-Location-Id`, listing only allowed locations).
-  - A promotion/plan banner from `GET /entitlements` (shows days left when ≤ 90).
-  - The `usePlatform()` hook.
-- Speed:
-  - route-level code splitting;
-  - TanStack Query `staleTime` 30 s for lists;
-  - route loaders prefetch on link hover;
-  - optimistic create-customer;
-  - no UI library beyond shadcn/Radix.
-
-- [ ] **Step 1: Write failing tests**:
-  - Unit: `web platform secureStore round-trips`; `es falls back to en for missing key`; `every t() key used in apps/web exists in en`.
-  - E2E `login.spec.ts`: sign up a synthetic user → forced to `/mfa` → enroll TOTP → dashboard; `/` before MFA redirects to `/mfa`; the customers page shows a masked SSN; switching to ES changes the sidebar labels.
-  - E2E `locations.spec.ts`: the owner installs a test promotion key (signed by the throwaway test key pair, with the test public key configured) and creates a second location; a sales user assigned to location A sees only A in the switcher.
-  - E2E `a11y.spec.ts`: axe has no serious or critical violations on login, mfa, dashboard, customers and settings, in light and dark mode.
-- [ ] **Step 2: Run** `pnpm --filter web test:e2e`. Expected: FAIL.
-- [ ] **Step 3: Implement** with shadcn `Form`, `Input`, `Button`, `Card`, `Select`, `Dialog`, `Sonner`.
-- [ ] **Step 4: Run** `pnpm lint && pnpm --filter web test:e2e && pnpm size`. Expected: PASS. Lint proves there is no `navigator` use outside `packages/platform`; `size` proves the JS budgets.
-- [ ] **Step 5: Commit** `git commit -m "feat(web): fast wrap-ready SPA shell with MFA, i18n and dealer/location switchers"`
-
-### Task 14: Background worker
+### Task 14: Web foundation: platform, i18n, UI kit, SPA skeleton and budgets
 
 **Files:**
-- Create: `apps/worker/src/index.ts`, `apps/worker/src/jobs/{audit-verify,license-expiry,entitlement-expiry}.ts`, `apps/worker/test/jobs.test.ts`, `packages/db/src/schema/notifications.ts`, migration `0008_notifications.sql`
-- Modify: `docker/compose.dev.yml` (add `api`, `web` and `worker` for `pnpm dev:up --full`)
+- Dependencies:
+  - runtime: `react@19.3.1`, `react-dom@19.3.1`, `@tanstack/react-router@1.170.46`, `@tanstack/react-query@5.108.4`, `radix-ui@1.8.1`, `cn@0.5.2`, `class-variance-authority@0.7.1`, `lucide-react@1.85.0` and `sonner@2.0.8`;
+  - dev: `vite@8.4.0`, `@vitejs/plugin-react@6.3.0`, `@tanstack/router-plugin@1.170.0`, `tailwindcss@4.3.5`, `@tailwindcss/vite@4.3.5`, `tw-animate-css@1.4.0`, `shadcn@4.23.1`, `@playwright/test@1.65.2` and `@axe-core/playwright@4.14.1`;
+  - **not** `next-themes`.
+- Create:
+  - `packages/platform/src/{index,web}.ts` (the `Platform` interface as in v5) and `packages/platform/test/web.test.ts`;
+  - `packages/i18n/src/{index,en,es}.ts` and `packages/i18n/test/i18n.test.ts`;
+  - `packages/ui/`:
+    - `components.json` (made with `pnpm dlx shadcn@4.23.1 init -b radix`);
+    - `src/styles/globals.css`: `@import "tailwindcss"`, `@import "tw-animate-css"`, `@custom-variant dark (&:where(.dark, .dark *))`, brand tokens from `brand.css`, and `@source` covering `apps/web`;
+    - `src/theme.ts`: `useTheme()`, a local light/dark/system hook;
+    - components `button`, `input`, `card`, `select`, `dialog`, `form` and `sonner`, with the sonner wrapper using `useTheme`, not `next-themes`.
+  - `apps/web/`:
+    - `components.json`;
+    - `vite.config.ts`: `tanstackRouter({ target: "react", autoCodeSplitting: true })` **before** `react()`, `tailwindcss()`, and `build.manifest: true`;
+    - `src/main.tsx`, `src/router.tsx` (`defaultPreload: "intent"`, `defaultPreloadStaleTime: 0`) and `src/routes/__root.tsx`;
+    - `playwright.config.ts`, with a `webServer` array for api and web.
+  - `scripts/size-check.ts` and `apps/web/budgets.json` (initial JS ≤ 250 KB gzip, route chunk ≤ 100 KB). The script reads `dist/.vite/manifest.json`: initial JS is the `isEntry` chunk plus the closure of its static `imports`, and `isDynamicEntry` chunks are route chunks.
+  - The root script `pnpm size`, and a CI step after `build`.
+- Modify:
+  - `packages/brand/scripts/sync.ts`: render `icon-192.png`, `icon-512.png` and `apple-touch-icon.png` from `logo-mark.svg` with a Playwright `page.screenshot({ omitBackground: true })`, and add them to the manifest;
+  - `biome.json`: `noRestrictedGlobals: ["navigator"]`, with an override for `packages/platform/**`.
 
 **Interfaces:**
-- Consumes: `verifyAuditChain`, `license_documents`, `dealer_licenses`, `Clock`.
 - Produces:
-  - `registerJobs(boss: PgBoss, deps): Promise<void>`.
-  - Job `audit.verify` (daily per dealer; creates an owner notification and an error log line when `ok: false`).
-  - Job `license.expiry` (daily; notifications at **90, 30 and 7 days** before a license document's `expires_on`, once each).
-  - Job `entitlement.expiry` (daily; same 90/30/7 reminders for the promotion or paid license key).
-  - Table `notifications(dealer_id, id, location_id null, kind, body_key, body_vars jsonb, created_at, read_at)`. Bodies are i18n keys, not text.
+  - `usePlatform(): Platform`;
+  - `t(key: MessageKey, vars?: Record<string, string | number>): string`, plus `setLocale("en" | "es")`;
+  - `useTheme(): { theme: "light" | "dark" | "system"; setTheme }`;
+  - `@dms/ui` components;
+  - `checkBudgets(manifestPath, budgets): { ok: boolean; initialKb: number; routes: { file: string; kb: number }[] }`.
 
-- [ ] **Step 1: Write failing tests**: `audit.verify ok on intact chain`; `audit.verify alerts on tampered chain`; `license.expiry notifies at 90/30/7 days exactly once each` (FixedClock walking 100 days); `expired license document is reported as expired`; `promotion key reminder at 30 days`; `jobs run under withDealer per dealer`.
+- [ ] **Step 1: Write the failing tests:**
+  - `web platform secureStore round-trips`;
+  - `es falls back to en for missing key`;
+  - `every t() key used in apps/web exists in en`;
+  - `size check fails when initial JS exceeds budget` (fixture manifest);
+  - `size check ignores dynamic route chunks in the initial total`;
+  - `brand sync renders 192 and 512 PNG icons`;
+  - `lint forbids navigator outside packages/platform` (a fixture file run through Biome).
+- [ ] **Step 2: Run** `pnpm test`. Expected: FAIL.
+- [ ] **Step 3: Implement** the files above.
+- [ ] **Step 4: Run** `pnpm verify && pnpm --filter web build && pnpm size`. Expected: PASS. Run `ui-reviewer`.
+- [ ] **Step 5:** Owner review, then commit `git commit -m "feat(web): platform, i18n, ui kit and spa skeleton with budgets"`.
+
+### Task 15: Web auth screens: login, MFA, recovery, step-up and idle lock
+
+**Files:**
+- Create:
+  - `apps/web/src/lib/api.ts`: a typed `hc<AppType>` client that sends credentials, `X-Dealer-Id` and `X-Location-Id`, and maps the error envelope to toasts;
+  - `apps/web/src/lib/auth.ts`: the auth context for `createRootRouteWithContext`;
+  - `apps/web/src/lib/idle.ts`: 30-minute idle → lock screen;
+  - routes `login`, `mfa` (enroll + verify), `mfa/recovery` and `_app` (layout whose `beforeLoad` redirects to `/login` or `/mfa`);
+  - `apps/web/src/components/step-up-dialog.tsx`;
+  - `apps/web/e2e/login.spec.ts`.
+
+**Interfaces:**
+- Consumes: the Task 11 auth routes, `@dms/ui`, `t()`, and `seedUser(..., { totp })` via an E2E seed fixture.
+- Produces: `useStepUp(): () => Promise<void>`, which opens the step-up dialog and resolves after verification. Route guards are UX only; the API enforces every rule.
+
+- [ ] **Step 1: Write the failing E2E tests** in `login.spec.ts`:
+  - `seeded owner signs in, is forced to /mfa, enrolls TOTP and reaches the dashboard` (the TOTP code is computed in the test);
+  - `/ before MFA redirects to /mfa`;
+  - `recovery code signs in once`;
+  - `idle 30 minutes shows the lock screen` (`page.clock`);
+  - `step-up dialog appears for a reveal after 10 minutes`.
+- [ ] **Step 2: Run** `pnpm --filter web test:e2e login`. Expected: FAIL.
+- [ ] **Step 3: Implement**. All copy goes through `t()`.
+- [ ] **Step 4: Run** `pnpm verify && pnpm test:e2e && pnpm size`. Expected: PASS. Run `ui-reviewer`.
+- [ ] **Step 5:** Owner review, then commit `git commit -m "feat(web): login, mfa, recovery, step-up and idle lock"`.
+
+### Task 16: Web app shell: switchers, plan banner, customers and settings
+
+**Files:**
+- Create:
+  - `apps/api/src/routes/me.ts`: `GET /me/dealers`, using `dealersForUser` with the session user id and `requireMfa`;
+  - `apps/web/src/routes/_app/{index,customers,customers.$id,settings.locations,settings.license}.tsx`;
+  - the sidebar (Inventory, Deals, Customers, Records, Settings), the dealer switcher, the location switcher (allowed locations only), the plan banner (`GET /entitlements`; days left when ≤ 90) and the EN/ES toggle;
+  - `apps/web/e2e/{locations,a11y}.spec.ts`.
+- Loaders use `queryClient.query({ ...opts, staleTime: "static" })` (`ensureQueryData` is deprecated in Query 5.108). Lists use `staleTime: 30_000`. Create-customer is optimistic (`onMutate(vars, context)`).
+
+**Interfaces:**
+- Consumes: Tasks 10–15.
+- Produces: the complete Phase 1 shell.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `GET /me/dealers lists only the user's dealers` (API);
+  - E2E `locations.spec.ts`: `owner installs a test promotion key and creates a second location`; `sales assigned to location A sees only A in the switcher`;
+  - E2E `login.spec.ts`: add `customers page shows a masked SSN` and `switching to ES changes the sidebar labels`;
+  - E2E `a11y.spec.ts`: axe (tags `wcag2a`, `wcag2aa`, `wcag21a`, `wcag21aa`) finds no `serious` or `critical` violations on login, mfa, dashboard, customers and settings, in light and dark mode.
 - [ ] **Step 2: Run**. Expected: FAIL.
-- [ ] **Step 3: Implement** with pg-boss (schema `pgboss`, owner URL). Handlers use `withDealer`. Register `notifications` in the leak suite.
-- [ ] **Step 4: Run** `pnpm test` at root. Expected: all PASS; `pnpm dev:up --full` serves `http://localhost:5173`.
-- [ ] **Step 5: Commit** `git commit -m "feat(worker): audit verification and license/promotion expiry reminders"`
+- [ ] **Step 3: Implement** with shadcn `Form`, `Input`, `Button`, `Card`, `Select`, `Dialog` and `Sonner`.
+- [ ] **Step 4: Run** `pnpm lint && pnpm verify && pnpm test:e2e && pnpm size`. Expected: PASS. Run `ui-reviewer` and the security review.
+- [ ] **Step 5:** Owner review, then commit `git commit -m "feat(web): fast wrap-ready SPA shell with MFA, i18n and dealer/location switchers"`.
 
-### Task 15: Synthetic seed data, backup/restore and Plan 1 acceptance
+### Task 17: Background worker
 
 **Files:**
-- Create: `packages/db/src/seed.ts` (`pnpm db:seed`; deterministic). It seeds:
-  - dealer "Example Motors Inc." with locations "Main Lot" and "Second Lot";
-  - users owner/fi/sales/auditor `@example.test`, with a dev-only TOTP secret printed once;
-  - 200 synthetic customers;
+- Dependency: `pg-boss@12.40.1` (ESM; `import { PgBoss } from "pg-boss"`; Node ≥ 22.12).
+- Modify:
+  - `docker/postgres/init/02-roles.sql`: add `dms_worker LOGIN NOBYPASSRLS NOCREATEDB`, with `statement_timeout 15s`;
+  - `.env.example` (append): `DMS_WORKER_PASSWORD=` and `DATABASE_URL_WORKER=…dms_worker…`;
+  - `scripts/gen-env.sh` and `@dms/config`.
+- Create:
+  - a migration from `pnpm db:generate --custom --name worker_role`. It contains:
+    - `GRANT USAGE ON SCHEMA app TO dms_worker`;
+    - per-table grants equal to `dms_app`'s on the **current** tenant tables. There are **no default privileges** for `dms_worker`, so every later migration that adds a table grants it explicitly. `tenantRlsSql` gains an optional `grants` argument that emits the app and worker grants together;
+    - `GRANT EXECUTE ON FUNCTION app.list_dealer_ids() TO dms_worker`;
+  - `packages/db/src/schema/notifications.ts`: `notifications(dealer_id, id, location_id null, kind, subject_id, threshold_days int, body_key, body_vars jsonb, created_at, read_at)`, with unique `(dealer_id, kind, subject_id, threshold_days)`, and a migration from `pnpm db:generate --name notifications` with `tenantRlsSql` appended;
+  - `apps/worker/src/queues.ts`: `export const QUEUES = ["audit.verify", "license.expiry", "entitlement.expiry"] as const`;
+  - `scripts/pgboss-migrate.ts`: runs as `dms_owner`. It starts PgBoss with `migrate: true`, so schema `pgboss` is created and migrated, then calls **`createQueue` for every name in `QUEUES`**, then grants `dms_worker` USAGE and DML on `pgboss`. `pnpm db:migrate` calls it;
+  - `packages/db/test/helpers/vitest.ts`: `dbTestConfig(prefix, { pgboss?: boolean })`. With `pgboss: true`, global setup runs the pg-boss migration and grants on the template too. `apps/worker` uses `dbTestConfig("worker", { pgboss: true })`;
+  - `apps/worker/src/index.ts`: `new PgBoss({ connectionString: DATABASE_URL_WORKER, migrate: false, createSchema: false })`. It never calls `createQueue`, because the queues already exist from `pgboss-migrate`. Then `work`/`schedule`, with a graceful `stop()` on SIGTERM. A test checks whether `send` needs more than DML; if it does, the grant goes into `pgboss-migrate`, never CREATE;
+  - `apps/worker/src/jobs/{audit-verify,license-expiry,entitlement-expiry}.ts`;
+  - `apps/worker/test/jobs.test.ts` and `apps/worker/vitest.config.ts`;
+  - `packages/db/test/helpers/setup-worker.ts`: also `GRANT CONNECT` on each per-worker test database to `dms_auth` and `dms_worker`, when those roles exist. Task 11 adds the same for `dms_auth`;
+  - `packages/db/src/dealers.ts`: add `listDealerIds(db: WorkerDb): Promise<string[]>`;
+  - `packages/db/src/catalog.ts`: add `workerProblems`. On every table in `app`, `dms_worker`'s privileges must be a subset of `dms_app`'s (so an append-only revoke can't miss the worker). It also flags `dms_worker` membership in any role, and any grant on auth tables. The check reads `has_table_privilege('dms_worker', …)`, so it runs on the app connection;
+  - `docker/{api,web,worker}.Dockerfile`.
+- Modify: `docker/compose.dev.yml`, so `pnpm dev:up --full` adds `api`, `web` and `worker`. Register `notifications` via `registerLocationTable`.
+- Modify `.github/workflows/ci.yml`: add an `images` job that builds the three images. Spec §5.1 tooling requires these extra steps, each GitHub Action pinned by commit SHA:
+  - a container vulnerability scan (Trivy) that fails on HIGH/CRITICAL;
+  - an SBOM (CycloneDX) uploaded as an artifact;
+  - keyless signing with cosign (GitHub OIDC; no stored keys), on `main` only.
+
+**Interfaces:**
+- Consumes: `verifyAuditChain`, `license_documents`, `dealer_licenses`, `Clock`, `withDealer` (the worker process calls `initAppDb(DATABASE_URL_WORKER)`).
+- Produces:
+  - `registerJobs(boss: PgBoss, deps: { clock: Clock; logger: Logger }): Promise<void>`;
+  - the jobs `audit.verify`, `license.expiry` and `entitlement.expiry`, each daily (`schedule(name, cron, data, { tz: "America/Los_Angeles" })`). Each one iterates `listDealerIds()` and runs per dealer under `withDealer`. Job payloads carry **ids only**: the `pgboss` tables have no RLS;
+  - handlers are idempotent, because `retryLimit` defaults to 2: notifications insert with `ON CONFLICT DO NOTHING` on the unique key.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `audit.verify ok on intact chain`;
+  - `audit.verify alerts on tampered chain`;
+  - `license.expiry notifies at 90/30/7 days exactly once each` (`FixedClock` walking 100 days);
+  - `expired license document is reported as expired`;
+  - `promotion key reminder at 30 days`;
+  - `jobs run under withDealer per dealer`;
+  - `a retried job creates no duplicate notification`;
+  - `worker role can list dealers but app role cannot`;
+  - `worker reads nothing without a dealer setting`;
+  - `worker privileges never exceed the app's` (catalog self-test: a grant only to `dms_worker` is flagged);
+  - `test databases have the pgboss schema and queues`.
+- [ ] **Step 2: Run** `pnpm --filter worker test`. Expected: FAIL.
+- [ ] **Step 3: Implement**.
+- [ ] **Step 4: Run** `pnpm verify`; then `pnpm dev:up --full` serves `http://localhost:5173`. Expected: PASS. Run the security review.
+- [ ] **Step 5:** Owner review, then commit `git commit -m "feat(worker): audit verification and license/promotion expiry reminders"`.
+
+### Task 18: Synthetic seed data, backup/restore and Plan 1 acceptance
+
+**Files:**
+- Create `packages/db/src/seed.ts` (`pnpm db:seed`; deterministic: `fakePerson(seed)`, `fakeVin(seed)`). It seeds:
+  - the dealer "Example Motors Inc." with the locations "Main Lot" and "Second Lot";
+  - users owner/fi/sales/auditor `@example.test`, created through `dms_auth` (sign-up is off). Each has TOTP enrolled, and a dev-only TOTP secret is printed once;
+  - 200 synthetic customers (encrypted fields via `@dms/crypto`);
   - license documents with varied expiry dates.
 
   It refuses to run when `NODE_ENV=production`.
-- Create: `scripts/db-backup.sh` (`pg_dump -Fc` to `backups/<timestamp>.dump` + a sha256 file; MinIO mirror to `backups/objects/`) and `scripts/db-restore.sh` (restore into a new DB `dms_restore_check`, run `verifyAuditChain` for every dealer, print counts)
-- Create: `scripts/test/review-focus.test.ts`, `scripts/perf/api-p95.ts` (a loop using `fetch`, no load-testing library; reports p95 for `GET /customers` on seed data) and the root script `pnpm perf:api`
-- The backup/restore test is `scripts/test/backup-restore.slow.test.ts`, so it runs under `pnpm test:slow` (defined in Task 1)
-- Create: `docs/runbooks/local-dev.md` (setup, reset, seed, backup/restore, common errors), `docs/runbooks/key-handling.md` (MASTER_KEY generation, storage and rotation; license public key)
+- Create:
+  - `scripts/db-backup.sh`: `compose exec -T postgres pg_dump -U postgres -Fc dms` (using `scripts/lib/compose.sh`) to `backups/<timestamp>.dump`, plus a sha256 file and a MinIO mirror. It runs **as the Postgres superuser**: FORCE RLS makes `pg_dump` as `dms_owner` fail;
+  - `scripts/db-restore.sh`: restores into a new DB `dms_restore_check`, then runs `verifyAuditChain` for every id from `list_dealer_ids` (on the worker role, against the restore DB) and prints counts;
+  - `scripts/test/review-focus.test.ts` and `scripts/perf/api-p95.ts`, plus the root script `pnpm perf:api`;
+  - `scripts/test/backup-restore.slow.test.ts`;
+  - `docs/runbooks/local-dev.md` and `docs/runbooks/key-handling.md` (MASTER_KEY, `DMS_AUTH_SECRET`, the license public key, and master-key rotation with `rotateMasterKey(old, new, listDealerIds())`).
 
-- [ ] **Step 1: Write failing tests**: `seed is deterministic` (two runs produce the same row hashes); `seed refuses production`; `review focus tests exist` (every name in this plan's Review Focus is found in the test files); `backup then restore keeps audit chain valid` (integration, tagged `slow`).
+- [ ] **Step 1: Write the failing tests:**
+  - `seed is deterministic` (two runs produce the same row hashes);
+  - `seed refuses production`;
+  - `review focus tests exist`;
+  - `backup runs as a role that sees every dealer` (the dump contains rows from both seeded dealers);
+  - `backup then restore keeps audit chain valid` (slow).
 - [ ] **Step 2: Run**. Expected: FAIL.
 - [ ] **Step 3: Implement**.
 - [ ] **Step 4: Run** `pnpm verify && pnpm test:slow && pnpm perf:api`. Expected: PASS, p95 ≤ 150 ms.
-- [ ] **Step 5: Commit** `git commit -m "chore: synthetic seed, backup/restore check and plan 1 acceptance"`. Then write `docs/progress/plan-1-report.md` (tasks, test counts, budgets measured, deferred items) and stop.
+- [ ] **Step 5:** Owner review, then commit `git commit -m "chore: synthetic seed, backup/restore check and plan 1 acceptance"`. Then write `docs/progress/plan-1-report.md` (tasks, test counts, budgets measured, deferred items) and stop.
 
 ---
 
