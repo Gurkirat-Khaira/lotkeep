@@ -76,7 +76,7 @@ Task 1 **builds around them and must not overwrite them**. Change them only when
   - `dms_lister`: NOLOGIN BYPASSRLS. It owns only the two dealer-listing functions, and its only member is `dms_owner` (SET, not INHERIT);
   - `dms_auth`: Better Auth only, no tenant tables (Task 11);
   - `dms_worker`: background jobs, NOBYPASSRLS, may call `list_dealer_ids` (Task 17).
-  - No role besides the superuser ever has BYPASSRLS in a login session.
+  - A login session never has BYPASSRLS by default. Only `dms_owner` (migrations) can `SET ROLE dms_lister`, and it never inherits it. Its power is no greater than what it already has as table owner.
 - **Auth policy** (owner decisions 2026-12-01):
   - public sign-up is off;
   - a passkey with user verification counts as MFA;
@@ -163,7 +163,7 @@ Anything not listed here needs the owner's OK first. Record the reason in an ADR
 ## Task order and dependencies
 
 1 → … → 6 (done) → 7 → 8 → 9 → 10 → 11 → 12 → 13 → 14 → 15 → 16 → 17 → 18.
-- Task 7 must come before 9 (`dealersForUser`) and 17 (`listDealerIds`).
+- Task 7 must come before 11 and 16 (`dealersForUser`) and 17 (`listDealerIds`).
 - Task 14 depends only on Tasks 1–3, so it may run before or alongside 9–13.
 - Tasks 15–16 need 11–14.
 
@@ -380,12 +380,12 @@ it("suite variants normalize equal", () => {
 ### Task 7: Dealer listing under forced RLS (lister role)
 
 **Files:**
-- Create: `docker/postgres/init/02-roles.sql`. It must be **idempotent** (`DO $$ … IF NOT EXISTS … $$`) and creates `dms_lister NOLOGIN NOINHERIT BYPASSRLS`, then runs `GRANT dms_lister TO dms_owner WITH INHERIT FALSE, SET TRUE`. Tasks 11 and 17 add their roles here.
-- Create: `scripts/db-bootstrap.sh`. It runs `02-roles.sql` as the container superuser (`docker compose exec -T postgres psql -U postgres -d dms -f /docker-entrypoint-initdb.d/02-roles.sql`) and never prints secrets. Modify `scripts/dev.sh` so `up` calls it after Postgres is healthy.
+- Create: `docker/postgres/init/02-roles.sql`. It must be **idempotent** (`DO $$ … IF NOT EXISTS … $$`) and creates `dms_lister NOLOGIN NOINHERIT BYPASSRLS`, then runs `GRANT dms_lister TO dms_owner WITH INHERIT FALSE, SET TRUE`. Tasks 11 and 17 add their login roles here. Each one gets `GRANT CONNECT ON DATABASE dms`, and its password comes from `\getenv`. Its env var is added to the `postgres` service in `docker/compose.dev.yml`, and `02-roles.sql` stops with a clear error if the variable is unset.
+- Create: `scripts/lib/compose.sh`. It holds the `compose()` wrapper (`docker compose --env-file "$ROOT/.env" -f docker/compose.dev.yml …`), moved out of `scripts/dev.sh` so every script uses the repo's compose file. Then create `scripts/db-bootstrap.sh`, which runs `compose exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d dms -f /docker-entrypoint-initdb.d/02-roles.sql` and never prints secrets. Modify `scripts/dev.sh` so `up` calls it after Postgres is healthy.
 - Create a migration with `pnpm db:generate --custom --name dealer_listing`. It contains:
   - `GRANT USAGE ON SCHEMA app` and `GRANT SELECT ON app.dealers, app.memberships` to `dms_lister`;
   - the functions `app.list_dealer_ids() RETURNS SETOF uuid` and `app.dealers_for_user(p_user uuid) RETURNS TABLE(dealer_id uuid, membership_id uuid, role app.membership_role)` (active memberships only). Both are `LANGUAGE sql STABLE SECURITY DEFINER SET search_path = app, pg_temp`;
-  - `ALTER FUNCTION … OWNER TO dms_lister`;
+  - `GRANT CREATE ON SCHEMA app TO dms_lister`, then `ALTER FUNCTION … OWNER TO dms_lister`, then `REVOKE CREATE ON SCHEMA app FROM dms_lister`. Postgres requires the new owner to have CREATE on the schema when ownership changes, and ownership persists after the revoke;
   - `REVOKE EXECUTE … FROM PUBLIC`;
   - `GRANT EXECUTE ON FUNCTION app.dealers_for_user TO dms_app`. `list_dealer_ids` gets no grant here; Task 17 grants it to `dms_worker`.
 - Create `packages/db/src/dealers.ts`. Modify `packages/db/src/catalog.ts`, `packages/db/src/index.ts`, and `packages/db/test/helpers/global-setup.ts`; the last one must fail with a clear message if `dms_lister` is missing ("run scripts/db-bootstrap.sh").
@@ -405,7 +405,7 @@ it("suite variants normalize equal", () => {
   - `dealers_for_user returns only that user's active memberships`: a user in A and B, disabled in B, gets `[A]`.
   - `lister functions return no row data`: the result columns are exactly `dealer_id`, `membership_id` and `role`.
   - `public cannot execute lister functions`: `has_function_privilege('public', …, 'EXECUTE')` is false.
-  - `no login role is a member of dms_lister`.
+  - `dms_lister cannot log in and its only member is dms_owner without INHERIT`.
   - `catalog rejects a definer function without pinned search_path`: a self-test with a probe function.
   - `dealersForUser rejects a non-uuid`.
 - [ ] **Step 2: Run** `pnpm --filter @dms/db test dealer-listing`. Expected: FAIL.
@@ -540,18 +540,20 @@ it("suite variants normalize equal", () => {
 - Create:
   - `packages/db/src/schema/auth.ts`:
     - columns added to `users`: `name`, `email_verified`, `image`, `updated_at`, `two_factor_enabled`;
-    - new tables `session` (plus the `mfa_verified_at` column), `account`, `verification`, `two_factor`, `passkey`, and `auth_failures(user_id, kind, count, window_start, locked_until)`;
+    - new tables `session` (plus the `mfa_verified_at` column), `account`, `verification`, `two_factor`, `passkey`, and `auth_failures(subject_hash, kind, count, window_start, locked_until)`. `subject_hash` is an HMAC-SHA256 of the normalized email, keyed by `DMS_AUTH_SECRET`, so unknown emails are counted and lock exactly like real ones;
     - a port of `pnpm dlx auth@1.7.29 generate` output, using snake_case columns.
-  - A migration from `pnpm db:generate --name auth`, with these grants appended:
-    - `dms_auth`: full DML on the auth tables, and SELECT, INSERT and UPDATE on `users`;
-    - `dms_app`: SELECT on `users` and `session`, and nothing else on auth tables;
-    - remove the INSERT on `users` that `dms_app` had before.
+  - A migration from `pnpm db:generate --name auth`, with these grants appended. Default privileges from `01-roles.sql` give `dms_app` (and later `dms_worker`) full DML on every new table, so the migration **revokes first**:
+    - `REVOKE ALL ON app.session, app.account, app.verification, app.two_factor, app.passkey, app.auth_failures FROM dms_app` (and `dms_worker` if it exists);
+    - `REVOKE INSERT ON app.users FROM dms_app`;
+    - `GRANT SELECT ON app.session TO dms_app`;
+    - `dms_auth`: `GRANT USAGE ON SCHEMA app`, full DML on the six auth tables, and SELECT, INSERT and UPDATE on `users`. No grant on any tenant table.
   - `apps/api/src/auth/{config,hooks,session-policy,lockout}.ts`;
   - `apps/api/src/middleware/{require-session,require-mfa,require-recent-mfa,require-role}.ts`;
   - `apps/api/test/auth.test.ts` and `docs/adr/0007-auth-session-policy.md`.
 - Modify:
   - `packages/db/src/registry.ts`: `GLOBAL_TABLES` gains the six auth tables, and `GLOBAL_TABLE_PRIVILEGES` is keyed by role (`dms_app`, `dms_auth`);
   - `packages/db/test/helpers/seed.ts`: `seedUser` creates a credential account through `dms_auth`, and `enrollTotp(userId)` returns the secret for tests;
+  - `packages/db/test/helpers/setup-worker.ts`: `GRANT CONNECT` on each per-worker test database to `dms_auth`;
   - `apps/api/src/app.ts`: mount `app.all("/api/auth/*", (c) => auth.handler(c.req.raw))` after CORS, and remove the Task 9 stub.
 - Better Auth settings (`config.ts`):
   - `database: drizzleAdapter(authDb, { provider: "pg", schema })`, where `authDb` is a pool on `DATABASE_URL_AUTH`;
@@ -568,10 +570,14 @@ it("suite variants normalize equal", () => {
 - Custom code (Better Auth doesn't provide these):
   - `hooks.after` sets `session.mfa_verified_at` (from the `Clock`) after a TOTP, backup-code or passkey sign-in.
   - `hooks.before` rejects `trustDevice: true` with 400 `trust_device_disabled`.
-  - `requireSession` enforces a **12-hour absolute** limit from `session.created_at`.
-  - `requireMfa`: 403 `mfa_required` unless `two_factor_enabled` is set and `mfa_verified_at` is not null. Only `/api/auth/*`, `/health` and `/ready` skip it.
+  - `requireSession` uses the injected `Clock` for two checks:
+    - a **12-hour absolute** limit from `session.created_at`;
+    - a **30-minute idle** limit from `session.updated_at`, which Better Auth refreshes every 60 s.
+
+    Better Auth's own `expiresIn` uses system time, so it is only a second line of defense (ADR 0007).
+  - `requireMfa`: 403 `mfa_required` unless the session's `mfa_verified_at` is not null. It is set only after a TOTP or backup-code check, a passkey sign-in with user verification, or completed TOTP enrollment. A user with no MFA method can only reach the enrollment routes. Only `/api/auth/*`, `/health` and `/ready` skip it.
   - `requireRecentMfa(600_000)`: 403 `step_up_required`.
-  - Password lockout in `auth_failures`: 5 wrong passwords in 15 minutes lock the account for 15 minutes (429). The response for an unknown email is identical.
+  - Password lockout in `auth_failures`, keyed by `subject_hash`: 5 wrong passwords in 15 minutes lock the account for 15 minutes (429). Unknown emails take the same path, so the status, body and timing class are identical.
   - Audit `auth.login`, `auth.logout`, `auth.mfa_enrolled`, `auth.mfa_failed` and `auth.locked`, written under each dealer returned by `dealersForUser`.
 
 **Interfaces:**
@@ -589,7 +595,9 @@ it("suite variants normalize equal", () => {
   - `5 failed TOTP codes lock 15 minutes → 429` (sign-in and step-up);
   - `5 wrong passwords lock 15 minutes → 429`;
   - `login with unknown email takes same path as wrong password`;
-  - `idle session expires after 30 min`;
+  - `idle session expires after 30 min` (via `requireSession` and `FixedClock`);
+  - `passkey-only user with user verification passes requireMfa`;
+  - `unknown email also returns 429 after 5 failures`;
   - `absolute session limit 12h`;
   - `step-up required after 10 min`;
   - `bearer token from a TOTP-verified login works for API calls`;
@@ -802,14 +810,18 @@ it("suite variants normalize equal", () => {
 - Create:
   - a migration from `pnpm db:generate --custom --name worker_role`. It contains:
     - `GRANT USAGE ON SCHEMA app TO dms_worker`;
-    - the same table privileges as `dms_app` (existing tables, plus default privileges for future ones);
+    - per-table grants equal to `dms_app`'s on the **current** tenant tables. There are **no default privileges** for `dms_worker`, so every later migration that adds a table grants it explicitly. `tenantRlsSql` gains an optional `grants` argument that emits the app and worker grants together;
     - `GRANT EXECUTE ON FUNCTION app.list_dealer_ids() TO dms_worker`;
   - `packages/db/src/schema/notifications.ts`: `notifications(dealer_id, id, location_id null, kind, subject_id, threshold_days int, body_key, body_vars jsonb, created_at, read_at)`, with unique `(dealer_id, kind, subject_id, threshold_days)`, and a migration from `pnpm db:generate --name notifications` with `tenantRlsSql` appended;
-  - `scripts/pgboss-migrate.ts`: runs as `dms_owner`, creating schema `pgboss` and migrating it. It then grants `dms_worker` USAGE and DML on `pgboss`. `pnpm db:migrate` calls it;
-  - `apps/worker/src/index.ts`: `new PgBoss({ connectionString: DATABASE_URL_WORKER, migrate: false, createSchema: false })`, then `createQueue` for each queue before `work`/`schedule`, with a graceful `stop()` on SIGTERM;
+  - `apps/worker/src/queues.ts`: `export const QUEUES = ["audit.verify", "license.expiry", "entitlement.expiry"] as const`;
+  - `scripts/pgboss-migrate.ts`: runs as `dms_owner`. It starts PgBoss with `migrate: true`, so schema `pgboss` is created and migrated, then calls **`createQueue` for every name in `QUEUES`**, then grants `dms_worker` USAGE and DML on `pgboss`. `pnpm db:migrate` calls it;
+  - `packages/db/test/helpers/vitest.ts`: `dbTestConfig(prefix, { pgboss?: boolean })`. With `pgboss: true`, global setup runs the pg-boss migration and grants on the template too. `apps/worker` uses `dbTestConfig("worker", { pgboss: true })`;
+  - `apps/worker/src/index.ts`: `new PgBoss({ connectionString: DATABASE_URL_WORKER, migrate: false, createSchema: false })`. It never calls `createQueue`, because the queues already exist from `pgboss-migrate`. Then `work`/`schedule`, with a graceful `stop()` on SIGTERM. A test checks whether `send` needs more than DML; if it does, the grant goes into `pgboss-migrate`, never CREATE;
   - `apps/worker/src/jobs/{audit-verify,license-expiry,entitlement-expiry}.ts`;
-  - `apps/worker/test/jobs.test.ts` and `apps/worker/vitest.config.ts` (`dbTestConfig("worker")`);
+  - `apps/worker/test/jobs.test.ts` and `apps/worker/vitest.config.ts`;
+  - `packages/db/test/helpers/setup-worker.ts`: also `GRANT CONNECT` on each per-worker test database to `dms_auth` and `dms_worker`, when those roles exist. Task 11 adds the same for `dms_auth`;
   - `packages/db/src/dealers.ts`: add `listDealerIds(db: WorkerDb): Promise<string[]>`;
+  - `packages/db/src/catalog.ts`: add `workerProblems`. On every table in `app`, `dms_worker`'s privileges must be a subset of `dms_app`'s (so an append-only revoke can't miss the worker). It also flags `dms_worker` membership in any role, and any grant on auth tables. The check reads `has_table_privilege('dms_worker', …)`, so it runs on the app connection;
   - `docker/{api,web,worker}.Dockerfile`.
 - Modify: `docker/compose.dev.yml`, so `pnpm dev:up --full` adds `api`, `web` and `worker`. Register `notifications` via `registerLocationTable`.
 
@@ -829,7 +841,9 @@ it("suite variants normalize equal", () => {
   - `jobs run under withDealer per dealer`;
   - `a retried job creates no duplicate notification`;
   - `worker role can list dealers but app role cannot`;
-  - `worker reads nothing without a dealer setting`.
+  - `worker reads nothing without a dealer setting`;
+  - `worker privileges never exceed the app's` (catalog self-test: a grant only to `dms_worker` is flagged);
+  - `test databases have the pgboss schema and queues`.
 - [ ] **Step 2: Run** `pnpm --filter worker test`. Expected: FAIL.
 - [ ] **Step 3: Implement**.
 - [ ] **Step 4: Run** `pnpm verify`; then `pnpm dev:up --full` serves `http://localhost:5173`. Expected: PASS. Run the security review.
@@ -846,7 +860,7 @@ it("suite variants normalize equal", () => {
 
   It refuses to run when `NODE_ENV=production`.
 - Create:
-  - `scripts/db-backup.sh`: `docker compose exec -T postgres pg_dump -U postgres -Fc dms` to `backups/<timestamp>.dump`, plus a sha256 file and a MinIO mirror. It runs **as the Postgres superuser**: FORCE RLS makes `pg_dump` as `dms_owner` fail;
+  - `scripts/db-backup.sh`: `compose exec -T postgres pg_dump -U postgres -Fc dms` (using `scripts/lib/compose.sh`) to `backups/<timestamp>.dump`, plus a sha256 file and a MinIO mirror. It runs **as the Postgres superuser**: FORCE RLS makes `pg_dump` as `dms_owner` fail;
   - `scripts/db-restore.sh`: restores into a new DB `dms_restore_check`, then runs `verifyAuditChain` for every id from `list_dealer_ids` (on the worker role, against the restore DB) and prints counts;
   - `scripts/test/review-focus.test.ts` and `scripts/perf/api-p95.ts`, plus the root script `pnpm perf:api`;
   - `scripts/test/backup-restore.slow.test.ts`;

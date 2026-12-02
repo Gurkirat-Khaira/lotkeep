@@ -100,7 +100,7 @@ The constraints are CLAUDE.md, the spec (v5.2), the plan's Global Constraints an
   | `@axe-core/playwright` | 4.14.1 |
 
 - **Review Focus** gains three pinned tests:
-  - `lister role is not usable by the app for reads`;
+  - `app cannot list all dealers`;
   - `trust-device cannot skip MFA`;
   - `backup runs as a role that sees every dealer`.
 
@@ -175,7 +175,7 @@ Same as the plan, plus:
 - **Request ids:** generated server-side (UUIDv7). A client `X-Request-Id` is ignored, because the request id goes into audit rows.
 - **`secureHeaders`:** an explicit CSP (`default-src 'self'; frame-ancestors 'none'`), since Hono sends none by default.
 - **`bodyLimit`:** its `onError` returns the `AppError` envelope (413 `payload_too_large`).
-- **Timeouts:** a `timeout` middleware plus `SET LOCAL statement_timeout` inside `withDealer`, because Hono's timeout doesn't cancel queries.
+- **Timeouts:** the role-level `statement_timeout = 15s` (Task 2) caps every query. Hono's `timeout` doesn't cancel queries, so it isn't used.
 - **Rate limiter:** our own small in-memory token bucket that uses the injected `Clock`. There is no official Hono limiter.
 - **Dealer context:** the `X-Dealer-Id` membership check runs inside `withDealer(X)`, which RLS allows, so it doesn't need the lister.
 - **Typed client:** routes are chained, and the server and client share one Hono version.
@@ -288,3 +288,20 @@ Same as the plan, plus:
   the container, and is called by `pnpm dev:up`. CI starts from fresh volumes.
 - **Untested assumption:** that RLS is bypassed inside a SECURITY DEFINER function owned by a BYPASSRLS role follows from the docs but isn't stated outright, so Task 7 tests it first.
 - **Moving targets:** Better Auth versions move fast, so pins are exact and upgrades get a re-test.
+
+## 9. Plan review follow-ups (2026-12-02)
+
+The owner's `/code-review` of plan v6 found ten gaps. All were fixed in the plan:
+- **Lister role:**
+  - the migration grants and then revokes CREATE on the schema around the ownership change;
+  - the role-membership test now matches the design.
+- **New login roles:** `dms_auth` and `dms_worker` get CONNECT, schema USAGE and their compose passwords.
+- **Auth tables:**
+  - the auth migration revokes the default privileges before granting;
+  - `requireMfa` is based on `mfa_verified_at` alone, so passkey-only users pass;
+  - password lockout is keyed on an HMAC of the email, so unknown emails behave the same;
+  - the idle limit is also enforced in `requireSession` with the injected Clock.
+- **Scripts:** they share one compose wrapper.
+- **Worker:**
+  - no default privileges; `checkCatalog` checks the worker's privileges are a subset of the app's;
+  - pg-boss schema and queues are created by `dms_owner`, test databases included.
