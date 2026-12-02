@@ -1,5 +1,6 @@
 // @dms/db: schema, tenant-scoped app client, RLS helpers.
 export { type CatalogReport, checkCatalog, SECURITY_DEFINER_ALLOWLIST } from "./catalog";
+export { dealersForUser, type UserDealer } from "./dealers";
 export { DbError, toDbError } from "./errors";
 export {
   GLOBAL_TABLE_PRIVILEGES,

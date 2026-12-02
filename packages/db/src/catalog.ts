@@ -15,7 +15,19 @@ import {
 type Exec = { execute: (q: ReturnType<typeof sql>) => Promise<{ rows: unknown[] }> };
 
 /** SECURITY DEFINER functions in schema app that are allowed (each one needs a review). */
-export const SECURITY_DEFINER_ALLOWLIST: readonly string[] = [];
+/**
+ * SECURITY DEFINER functions allowed in schema app, keyed by exact signature (name plus argument
+ * types, so an overload never slips through), with the roles allowed to EXECUTE them besides the
+ * owner. Task 17 adds dms_worker to list_dealer_ids().
+ */
+export const SECURITY_DEFINER_ALLOWLIST: Readonly<Record<string, readonly string[]>> = {
+  "list_dealer_ids()": [],
+  "dealers_for_user(uuid)": ["dms_app"],
+};
+
+/** The only role allowed to own SECURITY DEFINER functions, and its pinned search_path. */
+const DEFINER_OWNER = "dms_lister";
+const DEFINER_SEARCH_PATH = "search_path=app, pg_temp";
 
 export type CatalogReport = {
   /** Tenant tables (dealer_id, plus the root) whose RLS is not both enabled and forced. */
@@ -36,6 +48,9 @@ export type CatalogReport = {
   globalTableProblems: string[];
   /** Tables where dms_app's actual SELECT/INSERT/UPDATE/DELETE differ from the declaration. */
   privilegeMismatches: string[];
+  /** Allowlisted definer functions that are missing, mis-owned, unpinned or PUBLIC-executable,
+   * and any membership in dms_lister other than dms_owner without INHERIT. */
+  definerProblems: string[];
 };
 
 /** The predicate as Postgres stores it (pg_policies.qual / with_check). */
@@ -119,6 +134,7 @@ export async function checkCatalog(db: Exec): Promise<CatalogReport> {
     forbiddenRelations: rels.filter((r) => KIND[r.kind]).map((r) => `${r.name} (${KIND[r.kind]})`),
     roleProblems: await roleProblems(db),
     privilegeMismatches: await privilegeMismatches(db),
+    definerProblems: await definerProblems(db),
     globalTableProblems: await globalTableProblems(db, new Set(tenant.map((t) => t.name))),
   };
 }
@@ -212,12 +228,12 @@ async function roleProblems(db: Exec): Promise<string[]> {
 
   const definers = (
     await db.execute(sql`
-      select p.proname as name from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+      select p.proname || '(' || oidvectortypes(p.proargtypes) || ')' as sig
+      from pg_proc p join pg_namespace n on n.oid = p.pronamespace
       where n.nspname = 'app' and p.prosecdef`)
-  ).rows as { name: string }[];
+  ).rows as { sig: string }[];
   for (const d of definers) {
-    if (!SECURITY_DEFINER_ALLOWLIST.includes(d.name))
-      problems.push(`SECURITY DEFINER app.${d.name}`);
+    if (!(d.sig in SECURITY_DEFINER_ALLOWLIST)) problems.push(`SECURITY DEFINER app.${d.sig}`);
   }
   return problems;
 }
@@ -325,5 +341,130 @@ async function privilegeMismatches(db: Exec): Promise<string[]> {
   for (const name of declared.keys()) {
     if (!seen.has(name)) problems.push(`${name}: declared but missing`);
   }
+  return problems;
+}
+
+async function definerProblems(db: Exec): Promise<string[]> {
+  const problems: string[] = [];
+  // A NULL proacl means the default ACL: owner plus PUBLIC EXECUTE.
+  const fns = (
+    await db.execute(sql`
+      select p.proname || '(' || oidvectortypes(p.proargtypes) || ')' as sig,
+        pg_get_userbyid(p.proowner) as owner,
+        coalesce(p.proconfig, '{}')::text[] as config,
+        case when p.proacl is null then array[pg_get_userbyid(p.proowner)::text, 'PUBLIC']
+          else coalesce((select array_agg(distinct case when x.grantee = 0 then 'PUBLIC'
+                                                   else pg_get_userbyid(x.grantee) end)
+                         from aclexplode(p.proacl) x where x.privilege_type = 'EXECUTE'), '{}')
+        end::text[] as executors
+      from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+      where n.nspname = 'app' and p.prosecdef`)
+  ).rows as { sig: string; owner: string; config: string[]; executors: string[] }[];
+  for (const [sig, allowed] of Object.entries(SECURITY_DEFINER_ALLOWLIST)) {
+    const fn = fns.find((f) => f.sig === sig);
+    if (!fn) {
+      problems.push(`${sig}: missing`);
+      continue;
+    }
+    if (fn.owner !== DEFINER_OWNER)
+      problems.push(`${sig}: owned by ${fn.owner}, expected ${DEFINER_OWNER}`);
+    if (!fn.config.includes(DEFINER_SEARCH_PATH)) {
+      problems.push(`${sig}: search_path is not pinned to app, pg_temp`);
+    }
+    const executors = fn.executors.filter((r) => r !== fn.owner);
+    for (const r of executors) {
+      if (!allowed.includes(r)) {
+        problems.push(`${sig}: executable by ${r} (allowed: ${allowed.join(",") || "none"})`);
+      }
+    }
+    for (const r of allowed)
+      if (!executors.includes(r)) problems.push(`${sig}: not executable by ${r}`);
+  }
+
+  // Members of an allowed role can call the function too, so every allowed role must have none.
+  const allowedRoles = [...new Set(Object.values(SECURITY_DEFINER_ALLOWLIST).flat())];
+  if (allowedRoles.length > 0) {
+    const inherited = (
+      await db.execute(sql`
+        select distinct r.rolname as role, m.rolname as member
+        from pg_auth_members a join pg_roles r on r.oid = a.roleid join pg_roles m on m.oid = a.member
+        where r.rolname in (${sql.join(
+          allowedRoles.map((x) => sql`${x}`),
+          sql`, `,
+        )})
+        order by 1, 2`)
+    ).rows as { role: string; member: string }[];
+    for (const i of inherited) {
+      problems.push(`${i.role}: member ${i.member} (could call its SECURITY DEFINER functions)`);
+    }
+  }
+
+  const lister = (
+    await db.execute(sql`
+      select r.rolcanlogin as login,
+        coalesce((select json_agg(x) from (
+            select m.rolname as member, bool_or(a.inherit_option) as inherit,
+              bool_or(a.admin_option) as admin
+            from pg_auth_members a join pg_roles m on m.oid = a.member
+            where a.roleid = r.oid group by m.rolname order by m.rolname) x), '[]') as members,
+        coalesce((select json_agg(m.rolname) from pg_auth_members a
+          join pg_roles o on o.oid = a.roleid join pg_roles m on m.oid = a.member
+          where o.rolname = 'dms_owner'), '[]') as owner_members,
+        (select count(*)::int from pg_proc where proowner = r.oid)
+          + (select count(*)::int from pg_class where relowner = r.oid)
+          + (select count(*)::int from pg_namespace where nspowner = r.oid)
+          + (select count(*)::int from pg_type where typowner = r.oid) as owned,
+        coalesce((select json_agg(g order by g) from (
+            select n.nspname || '.' || c.relname || ':' || p.priv as g
+            from pg_class c join pg_namespace n on n.oid = c.relnamespace
+            cross join unnest(array['SELECT','INSERT','UPDATE','DELETE','TRUNCATE','REFERENCES',
+                                    'TRIGGER']) p(priv)
+            where n.nspname not in ('pg_catalog', 'information_schema') and n.nspname not like 'pg\\_%'
+              and c.relkind in ('r', 'p', 'v', 'm', 'f')
+              and has_table_privilege(r.oid, c.oid, p.priv)
+            union all
+            select n.nspname || '.' || c.relname || ':' || p.priv || ' (column-level)'
+            from pg_class c join pg_namespace n on n.oid = c.relnamespace
+            cross join unnest(array['SELECT','INSERT','UPDATE','REFERENCES']) p(priv)
+            where n.nspname not in ('pg_catalog', 'information_schema') and n.nspname not like 'pg\\_%'
+              and c.relkind in ('r', 'p', 'v', 'm', 'f')
+              and has_any_column_privilege(r.oid, c.oid, p.priv)
+              and not has_table_privilege(r.oid, c.oid, p.priv)
+            union all
+            select n.nspname || '.' || c.relname || ':' || p.priv
+            from pg_class c join pg_namespace n on n.oid = c.relnamespace
+            cross join unnest(array['USAGE','SELECT','UPDATE']) p(priv)
+            where n.nspname not in ('pg_catalog', 'information_schema') and n.nspname not like 'pg\\_%'
+              and c.relkind = 'S' and has_sequence_privilege(r.oid, c.oid, p.priv)) t), '[]')
+          as table_privs
+      from pg_roles r where r.rolname = ${DEFINER_OWNER}`)
+  ).rows as {
+    login: boolean;
+    members: { member: string; inherit: boolean; admin: boolean }[];
+    owner_members: string[];
+    owned: number;
+    table_privs: string[];
+  }[];
+  const role = lister[0];
+  if (!role)
+    return [...problems, `${DEFINER_OWNER}: role is missing (run scripts/db-bootstrap.sh)`];
+  if (role.login) problems.push(`${DEFINER_OWNER}: can log in`);
+  for (const m of role.members) {
+    if (m.member !== "dms_owner" || m.inherit || m.admin) {
+      const how = [m.inherit && "INHERIT", m.admin && "ADMIN"].filter(Boolean).join(", ");
+      problems.push(`${DEFINER_OWNER}: member ${m.member}${how ? ` with ${how}` : ""}`);
+    }
+  }
+  // Anyone granted dms_owner could SET ROLE through it to dms_lister.
+  for (const m of role.owner_members)
+    problems.push(`dms_owner: member ${m} (can reach ${DEFINER_OWNER})`);
+  if (role.owned !== Object.keys(SECURITY_DEFINER_ALLOWLIST).length) {
+    problems.push(
+      `${DEFINER_OWNER}: owns ${role.owned} objects, expected only the allowlisted functions`,
+    );
+  }
+  const allowedPrivs = new Set(["app.dealers:SELECT", "app.memberships:SELECT"]);
+  for (const tp of role.table_privs)
+    if (!allowedPrivs.has(tp)) problems.push(`${DEFINER_OWNER}: has ${tp}`);
   return problems;
 }

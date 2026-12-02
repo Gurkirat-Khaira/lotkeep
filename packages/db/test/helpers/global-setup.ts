@@ -29,6 +29,15 @@ export default async function setup(): Promise<void> {
     for (const { datname } of [...stale.rows, ...legacy.rows]) {
       await admin.query(`drop database if exists ${ident(datname)} with (force)`);
     }
+    const lister = await admin.query(`
+      select 1 from pg_auth_members a
+      join pg_roles r on r.oid = a.roleid join pg_roles m on m.oid = a.member
+      where r.rolname = 'dms_lister' and m.rolname = 'dms_owner' and a.set_option`);
+    if (lister.rowCount === 0) {
+      throw new Error(
+        "Role dms_lister (and dms_owner's SET-only membership) is missing: run scripts/db-bootstrap.sh (pnpm dev:up does it)",
+      );
+    }
     await admin.query(`create database ${ident(templateDbName())}`);
     await admin.query(`revoke all on database ${ident(templateDbName())} from public`);
   } finally {

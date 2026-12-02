@@ -439,12 +439,15 @@ A review of the finished tasks against what Tasks 1–6 and the research taught.
 - Consumes: `getAppDb` (internal), `isUuid`, `DbError`.
 - Produces:
   - `dealersForUser(userId: string): Promise<{ dealerId: string; membershipId: string; role: Role }[]>`. It calls `app.dealers_for_user` on the app pool, outside `withDealer`, and rejects non-UUID ids before any SQL. The only caller is a handler holding a verified session's user id.
-  - `SECURITY_DEFINER_ALLOWLIST = ["list_dealer_ids", "dealers_for_user"]`.
+  - `SECURITY_DEFINER_ALLOWLIST = { "list_dealer_ids()": [], "dealers_for_user(uuid)": ["dms_app"] }`. It is keyed by exact signature, so overloads are caught, and lists who may EXECUTE besides the owner.
   - `checkCatalog` reports:
-    - `definerProblems`: a function not owned by `dms_lister`, a missing pinned `search_path`, or PUBLIC EXECUTE;
-    - in `roleProblems`: `dms_lister` members other than `dms_owner` (INHERIT false).
+    - `definerProblems`:
+      - an allowlisted function that is missing, not owned by `dms_lister`, lacks the pinned `search_path`, or is executable by anyone other than its listed roles;
+      - any `dms_lister` member other than `dms_owner` (no INHERIT, no ADMIN), or any member of `dms_owner`;
+      - `dms_lister` owning or reading anything beyond its two functions and SELECT on `dealers`/`memberships`;
+    - members of any role allowed to EXECUTE a definer function (they could call it too).
 
-- [ ] **Step 1: Write the failing tests:**
+- [x] **Step 1: Write the failing tests:**
   - `app cannot list all dealers`: `select app.list_dealer_ids()` as `dms_app` rejects with 42501.
   - `dealers_for_user returns only that user's active memberships`: a user in A and B, disabled in B, gets `[A]`.
   - `lister functions return no row data`: the result columns are exactly `dealer_id`, `membership_id` and `role`.
@@ -452,10 +455,10 @@ A review of the finished tasks against what Tasks 1–6 and the research taught.
   - `dms_lister cannot log in and its only member is dms_owner without INHERIT`.
   - `catalog rejects a definer function without pinned search_path`: a self-test with a probe function.
   - `dealersForUser rejects a non-uuid`.
-- [ ] **Step 2: Run** `pnpm --filter @dms/db test dealer-listing`. Expected: FAIL.
-- [ ] **Step 3: Implement** the files above; run `scripts/db-bootstrap.sh` and `pnpm db:migrate`.
-- [ ] **Step 4: Run** `pnpm verify`. Expected: PASS.
-- [ ] **Step 5:** Summarize the diff for the owner and **wait for approval**, then commit `git commit -m "feat(db): dealer listing functions under forced RLS"`.
+- [x] **Step 2: Run** `pnpm --filter @dms/db test dealer-listing`. Expected: FAIL.
+- [x] **Step 3: Implement** the files above; run `scripts/db-bootstrap.sh` and `pnpm db:migrate`.
+- [x] **Step 4: Run** `pnpm verify`. Expected: PASS.
+- [x] **Step 5:** Summarize the diff for the owner and **wait for approval**, then commit `git commit -m "feat(db): dealer listing functions under forced RLS"`.
 
 ### Task 8: Hash-chained audit log
 
@@ -856,7 +859,7 @@ A review of the finished tasks against what Tasks 1–6 and the research taught.
   - a migration from `pnpm db:generate --custom --name worker_role`. It contains:
     - `GRANT USAGE ON SCHEMA app TO dms_worker`;
     - per-table grants equal to `dms_app`'s on the **current** tenant tables. There are **no default privileges** for `dms_worker`, so every later migration that adds a table grants it explicitly. `tenantRlsSql` gains an optional `grants` argument that emits the app and worker grants together;
-    - `GRANT EXECUTE ON FUNCTION app.list_dealer_ids() TO dms_worker`;
+    - `GRANT EXECUTE ON FUNCTION app.list_dealer_ids() TO dms_worker` (as `dms_lister`, via `SET LOCAL ROLE`, since only the owner can grant), and add `"dms_worker"` to `SECURITY_DEFINER_ALLOWLIST["list_dealer_ids()"]`;
   - `packages/db/src/schema/notifications.ts`: `notifications(dealer_id, id, location_id null, kind, subject_id, threshold_days int, body_key, body_vars jsonb, created_at, read_at)`, with unique `(dealer_id, kind, subject_id, threshold_days)`, and a migration from `pnpm db:generate --name notifications` with `tenantRlsSql` appended;
   - `apps/worker/src/queues.ts`: `export const QUEUES = ["audit.verify", "license.expiry", "entitlement.expiry"] as const`;
   - `scripts/pgboss-migrate.ts`: runs as `dms_owner`. It starts PgBoss with `migrate: true`, so schema `pgboss` is created and migrated, then calls **`createQueue` for every name in `QUEUES`**, then grants `dms_worker` USAGE and DML on `pgboss`. `pnpm db:migrate` calls it;
