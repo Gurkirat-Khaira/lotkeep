@@ -163,6 +163,7 @@ Anything not listed here needs the owner's OK first. Record the reason in an ADR
 ## Task order and dependencies
 
 1 → … → 6 (done) → 7 → 8 → 9 → 10 → 11 → 12 → 13 → 14 → 15 → 16 → 17 → 18.
+- Task 6.1 (hardening) comes first. Its `tenantRlsSql` grants and `privilegeMismatches` are used by every later migration.
 - Task 7 must come before 11 and 16 (`dealersForUser`) and 17 (`listDealerIds`).
 - Task 14 depends only on Tasks 1–3, so it may run before or alongside 9–13.
 - Tasks 15–16 need 11–14.
@@ -377,6 +378,49 @@ it("suite variants normalize equal", () => {
 - [x] **Step 4: Run**. Expected: PASS; coverage for `packages/crypto` ≥ 95%.
 - [x] **Step 5: Commit** `git commit -m "feat(crypto): envelope field encryption, per-customer keys, blind index"`
 
+### Task 6.1: Hardening of Tasks 1–6 (owner request, 2026-12-02)
+
+A review of the finished tasks against what Tasks 1–6 and the research taught. It is numbered 6.1 so later task numbers stay the same.
+
+**Files:**
+- Modify:
+  - `docker/compose.dev.yml`: `postgres:16.16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d`, replacing 16.6. That is a minor upgrade with the same data format;
+  - `docker/postgres/init/01-roles.sql`: drop the default table and sequence grants to `dms_app`;
+  - `packages/db/src/{registry,catalog,rls,tenant-tables}.ts`;
+  - `pnpm-workspace.yaml`: `overrides` to move `@esbuild-kit/core-utils`' esbuild to a patched release (≥ 0.25);
+  - `package.json`: `packageManager: pnpm@12.25.1`, and ADR 0001's version table;
+  - `README.md`: the quick start (`scripts/setup.sh` → `pnpm dev:up` → `pnpm db:migrate` → `pnpm verify`);
+  - `packages/db/package.json` and `packages/db/vitest.config.ts`: a coverage floor (lines/functions ≥ 90%).
+- Create:
+  - a migration from `pnpm db:generate --custom --name least_privilege`. It contains `ALTER DEFAULT PRIVILEGES FOR ROLE dms_owner IN SCHEMA app REVOKE SELECT, INSERT, UPDATE, DELETE ON TABLES FROM dms_app` (and the same for sequences). Existing explicit grants stay;
+  - tests in `scripts/test/repo-hygiene.test.ts`, `packages/db/test/leak-suite.test.ts` and `packages/db/test/roles.test.ts`.
+
+**Interfaces:**
+- Produces:
+  - `type TablePrivilege = "SELECT" | "INSERT" | "UPDATE" | "DELETE"`;
+  - `registerTenantTable(table, sample, opts: { app: TablePrivilege[] })` and `registerLocationTable(…)`. `app` is **required**, so least privilege is never implicit. `ALL_TABLE_PRIVILEGES` is the explicit full set; `data_keys` declares `["SELECT", "INSERT", "UPDATE"]`;
+  - `ROOT_TABLE_PRIVILEGES` for `dealers`;
+  - `tenantRlsSql(table, column?, opts?: { grants?: Partial<Record<"dms_app" | "dms_worker", TablePrivilege[]>> })`, which emits explicit GRANTs after the policy;
+  - `checkCatalog(…).privilegeMismatches`. For every relation in `app`, `dms_app`'s actual privileges must **equal** what was declared:
+    - it checks the role by name, whatever role the session runs as;
+    - it covers all seven table privileges (including TRUNCATE, REFERENCES and TRIGGER), column-level grants, PUBLIC grants and memberships;
+    - undeclared relations (sequences and views included) and declared relations that are missing are reported too;
+  - `log` and `logger` are the only log path in `packages/*/src` and `apps/*/src`. A hygiene test bans `console.*` there.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `postgres image is 16.16 or later and every image is pinned by digest` (hygiene);
+  - `log calls never format values into the message` (hygiene: no template literal or `%s`/`%o` as the first argument of `log.*`/`logger.*`/`console.*` outside tests);
+  - `app role gets no privileges on a new table by default` (catalog self-test on the migrated template);
+  - `app privileges equal each table's declaration` (`privilegeMismatches` empty);
+  - `catalog flags a privilege the table did not declare` (self-test);
+  - `catalog flags truncate, column-level and undeclared-relation grants` (self-test, run from an owner session);
+  - `library and app source never use console` (hygiene);
+  - the dependency audit runs in CI over all dependencies (`pnpm audit --audit-level moderate`), not just production ones. It's a CI step rather than a unit test, so tests never need the network.
+- [ ] **Step 2: Run** `pnpm verify`. Expected: FAIL.
+- [ ] **Step 3: Implement** the files above; run `pnpm dev:up` (it pulls the new image) and `pnpm db:migrate`.
+- [ ] **Step 4: Run** `pnpm verify && pnpm --filter @dms/db db:check`. Expected: PASS. Run the security review.
+- [ ] **Step 5:** Owner review, then commit `git commit -m "chore: harden tasks 1-6 (postgres 16.16, least-privilege grants, audit, log hygiene)"`.
+
 ### Task 7: Dealer listing under forced RLS (lister role)
 
 **Files:**
@@ -468,7 +512,7 @@ it("suite variants normalize equal", () => {
   - `createApp(deps: { config; clock; logger; db }): Hono`, with routes **chained** so `export type AppType` works for `hc<AppType>`;
   - `c.get("requestId")`: a server-generated UUIDv7. A client-sent `X-Request-Id` is **ignored**;
   - `c.get("dealer") = { dealerId, membershipId, role }`, from `X-Dealer-Id`, verified by reading the membership **inside** `withDealer(X)`. That works under RLS without the lister role;
-  - `GET /health` → `{ status: "ok" }`; `GET /ready` → DB and S3 checks;
+  - `GET /health` → `{ status: "ok" }`; `GET /ready` → DB and S3 checks, plus `checkCatalog(appDb)`. A non-empty report returns 503 and logs only the problem names. Startup also runs it once and refuses to serve on failure;
   - `createRateLimiter({ capacity: number; refillPerSec: number; clock: Clock; key: (c) => string })`: an in-memory token bucket that returns 429 `rate_limited`. There is no third-party limiter.
 - Hardening:
   - `secureHeaders` with explicit `contentSecurityPolicy: { defaultSrc: ["'self'"], frameAncestors: ["'none'"] }`;
@@ -489,7 +533,8 @@ it("suite variants normalize equal", () => {
   - `oversized body → 413 envelope`;
   - `disallowed origin gets no CORS headers`;
   - `client X-Request-Id is ignored`;
-  - `rate limiter blocks then refills on the injected clock`.
+  - `rate limiter blocks then refills on the injected clock`;
+  - `ready returns 503 when the catalog check fails`.
 
   Use a test-only session stub until Task 11.
 - [ ] **Step 2: Run** `pnpm --filter api test`. Expected: FAIL.
@@ -824,6 +869,10 @@ it("suite variants normalize equal", () => {
   - `packages/db/src/catalog.ts`: add `workerProblems`. On every table in `app`, `dms_worker`'s privileges must be a subset of `dms_app`'s (so an append-only revoke can't miss the worker). It also flags `dms_worker` membership in any role, and any grant on auth tables. The check reads `has_table_privilege('dms_worker', …)`, so it runs on the app connection;
   - `docker/{api,web,worker}.Dockerfile`.
 - Modify: `docker/compose.dev.yml`, so `pnpm dev:up --full` adds `api`, `web` and `worker`. Register `notifications` via `registerLocationTable`.
+- Modify `.github/workflows/ci.yml`: add an `images` job that builds the three images. Spec §5.1 tooling requires these extra steps, each GitHub Action pinned by commit SHA:
+  - a container vulnerability scan (Trivy) that fails on HIGH/CRITICAL;
+  - an SBOM (CycloneDX) uploaded as an artifact;
+  - keyless signing with cosign (GitHub OIDC; no stored keys), on `main` only.
 
 **Interfaces:**
 - Consumes: `verifyAuditChain`, `license_documents`, `dealer_licenses`, `Clock`, `withDealer` (the worker process calls `initAppDb(DATABASE_URL_WORKER)`).
