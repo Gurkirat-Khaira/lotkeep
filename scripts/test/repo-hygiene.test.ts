@@ -100,7 +100,9 @@ describe("repo hygiene", () => {
 
   it("postgres image is 16.16 or later and every image is pinned by digest", () => {
     const compose = read("docker/compose.dev.yml");
-    const images = [...compose.matchAll(/^\s+image:\s*(\S+)|&minio-image\s+(\S+)/gm)]
+    const images = [
+      ...compose.matchAll(/^(?:\s+image:\s*(\S+)|x-minio-image:\s*&minio-image\s+(\S+))/gm),
+    ]
       .map((m) => m[1] ?? m[2] ?? "")
       .filter((i) => !i.startsWith("*"));
     expect(images.length).toBeGreaterThan(0);
