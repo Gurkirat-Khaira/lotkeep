@@ -28,11 +28,8 @@ GRANT CREATE ON DATABASE dms TO dms_owner;
 CREATE SCHEMA app AUTHORIZATION dms_owner;
 GRANT USAGE ON SCHEMA app TO dms_app;
 
--- Tables and sequences the owner creates later are usable (not owned) by the app.
-ALTER DEFAULT PRIVILEGES FOR ROLE dms_owner IN SCHEMA app
-  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO dms_app;
-ALTER DEFAULT PRIVILEGES FOR ROLE dms_owner IN SCHEMA app
-  GRANT USAGE, SELECT ON SEQUENCES TO dms_app;
+-- No default table or sequence privileges for dms_app: each migration grants exactly what its
+-- table declares (least privilege, Plan 1 Task 6.1; checked by checkCatalog).
 -- No default EXECUTE: a SECURITY DEFINER function runs as the owner and could bypass RLS, so each
 -- migration grants EXECUTE on the specific functions the app needs. PUBLIC gets nothing.
 ALTER DEFAULT PRIVILEGES FOR ROLE dms_owner REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;

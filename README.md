@@ -24,15 +24,19 @@ project keeps a **public, dated and cited model of what the law requires** (for 
 California CARS Act, SB 766) and enforces it as gates and deadlines in the workflow.
 
 ## Getting started (developers)
-Requirements: Node 22, pnpm, Docker, `gh`, and gitleaks ≥ 8.19.
+Requirements: Node 22, pnpm (the repo pins its version in `package.json`), Docker, `gh`, and
+gitleaks ≥ 8.19.
 
 ```bash
-scripts/setup.sh   # checks tools, installs git hooks and dependencies
+scripts/setup.sh   # checks tools, installs git hooks and dependencies, creates local secrets
+pnpm dev:up        # Postgres + MinIO in Docker (localhost only)
+pnpm db:migrate    # apply database migrations
 pnpm verify        # lint + typecheck + tests
 ```
 
-More commands (local database, seed data, the web app) arrive as the foundation plan is built. See
-[CLAUDE.md](CLAUDE.md) for the command table and [docs/](docs/) for the design, plans and decisions.
+`pnpm dev:down` stops the containers. `pnpm dev:reset` deletes the local data volumes, after a
+typed confirmation. See [CLAUDE.md](CLAUDE.md) for the full command table and [docs/](docs/) for
+the design, plans and decisions.
 
 ## Licensing
 - Everything outside `packages/ee/` is **AGPL-3.0** ([LICENSE](LICENSE)).

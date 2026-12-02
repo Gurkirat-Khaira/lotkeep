@@ -217,6 +217,66 @@ describe("catalog checks", () => {
     expect((await checkCatalog(appDb)).roleProblems).toEqual([]);
   });
 
+  it("app privileges equal each table's declaration", async () => {
+    expect((await checkCatalog(appDb)).privilegeMismatches).toEqual([]);
+  });
+
+  it("app role gets no privileges on a new table by default", async () => {
+    try {
+      await ownerDb.execute(sql`create table app.zz_default_probe (id int)`);
+      const r = await appDb.execute(sql`
+        select has_table_privilege('app.zz_default_probe', 'SELECT')
+            or has_table_privilege('app.zz_default_probe', 'INSERT')
+            or has_table_privilege('app.zz_default_probe', 'UPDATE')
+            or has_table_privilege('app.zz_default_probe', 'DELETE') as any`);
+      expect((r.rows[0] as { any: boolean }).any).toBe(false);
+    } finally {
+      await ownerDb.execute(sql`drop table if exists app.zz_default_probe`);
+    }
+  });
+
+  it("catalog flags a privilege the table did not declare (self-test)", async () => {
+    try {
+      await ownerDb.execute(sql`grant delete on app.data_keys to dms_app`);
+      expect((await checkCatalog(appDb)).privilegeMismatches).toContain(
+        "data_keys: dms_app has DELETE, declared SELECT,INSERT,UPDATE",
+      );
+    } finally {
+      await ownerDb.execute(sql`revoke delete on app.data_keys from dms_app`);
+    }
+  });
+
+  it("catalog flags truncate, column-level and undeclared-relation grants (self-test)", async () => {
+    try {
+      await ownerDb.execute(sql`grant truncate on app.locations to dms_app`);
+      await ownerDb.execute(sql`revoke select on app.data_keys from dms_app`);
+      await ownerDb.execute(sql`grant select (wrapped_key) on app.data_keys to dms_app`);
+      await ownerDb.execute(sql`create table app.zz_undeclared (id int)`);
+      await ownerDb.execute(sql`grant select on app.zz_undeclared to dms_app`);
+      const m = (await checkCatalog(ownerDb as never)).privilegeMismatches; // owner session: still checks dms_app
+      expect(m).toContain("locations: dms_app has TRUNCATE, declared SELECT,INSERT,UPDATE,DELETE");
+      expect(m.some((x) => x.startsWith("data_keys: dms_app has column-level"))).toBe(true);
+      expect(m).toContain("zz_undeclared: dms_app has privileges on an undeclared relation");
+    } finally {
+      await ownerDb.execute(sql`revoke truncate on app.locations from dms_app`);
+      await ownerDb.execute(sql`revoke select (wrapped_key) on app.data_keys from dms_app`);
+      await ownerDb.execute(sql`grant select on app.data_keys to dms_app`);
+      await ownerDb.execute(sql`drop table if exists app.zz_undeclared`);
+    }
+  });
+
+  it("catalog flags sequence usage granted to the app (self-test)", async () => {
+    try {
+      await ownerDb.execute(sql`create sequence app.zz_seq_probe`);
+      await ownerDb.execute(sql`grant usage on sequence app.zz_seq_probe to dms_app`);
+      expect((await checkCatalog(appDb)).privilegeMismatches).toContain(
+        "zz_seq_probe: dms_app has privileges on an undeclared relation",
+      );
+    } finally {
+      await ownerDb.execute(sql`drop sequence if exists app.zz_seq_probe`);
+    }
+  });
+
   it("global tables do not reference dealers or tenant tables", async () => {
     expect((await checkCatalog(appDb)).globalTableProblems).toEqual([]);
   });

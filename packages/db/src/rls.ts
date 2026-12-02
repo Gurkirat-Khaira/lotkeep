@@ -6,8 +6,19 @@ const IDENT = /^[a-z_][a-z0-9_]{0,62}$/;
 export const tenantPredicate = (column: string) =>
   `${column} = NULLIF(current_setting('app.dealer_id', true), '')::uuid`;
 
-/** ENABLE + FORCE row-level security and the tenant policy (USING + WITH CHECK). */
-export function tenantRlsSql(table: string, column = "dealer_id"): string {
+// Task 17 adds "dms_worker" when that role exists.
+type GrantRole = "dms_app";
+type Privilege = "SELECT" | "INSERT" | "UPDATE" | "DELETE";
+
+/**
+ * ENABLE + FORCE row-level security, the tenant policy (USING + WITH CHECK) and, since there are
+ * no default privileges (0006_least_privilege), the explicit grants for each role.
+ */
+export function tenantRlsSql(
+  table: string,
+  column = "dealer_id",
+  opts: { grants?: Partial<Record<GrantRole, readonly Privilege[]>> } = {},
+): string {
   if (!IDENT.test(table) || !IDENT.test(column)) {
     throw new Error("tenantRlsSql: table and column must be plain lowercase identifiers");
   }
@@ -17,5 +28,15 @@ export function tenantRlsSql(table: string, column = "dealer_id"): string {
     `ALTER TABLE ${t} ENABLE ROW LEVEL SECURITY;`,
     `ALTER TABLE ${t} FORCE ROW LEVEL SECURITY;`,
     `CREATE POLICY "${table}_tenant_isolation" ON ${t} USING (${p}) WITH CHECK (${p});`,
+    ...Object.entries(opts.grants ?? {}).map(([role, privs]) => {
+      if (
+        !privs?.length ||
+        privs.some((x) => !["SELECT", "INSERT", "UPDATE", "DELETE"].includes(x))
+      ) {
+        throw new Error("tenantRlsSql: grants must list SELECT/INSERT/UPDATE/DELETE");
+      }
+      if (role !== "dms_app") throw new Error("tenantRlsSql: unknown role");
+      return `GRANT ${privs.join(", ")} ON ${t} TO ${role};`;
+    }),
   ].join("\n--> statement-breakpoint\n");
 }

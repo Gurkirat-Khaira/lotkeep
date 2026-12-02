@@ -407,7 +407,7 @@ A review of the finished tasks against what Tasks 1–6 and the research taught.
     - undeclared relations (sequences and views included) and declared relations that are missing are reported too;
   - `log` and `logger` are the only log path in `packages/*/src` and `apps/*/src`. A hygiene test bans `console.*` there.
 
-- [ ] **Step 1: Write the failing tests:**
+- [x] **Step 1: Write the failing tests:**
   - `postgres image is 16.16 or later and every image is pinned by digest` (hygiene);
   - `log calls never format values into the message` (hygiene: no template literal or `%s`/`%o` as the first argument of `log.*`/`logger.*`/`console.*` outside tests);
   - `app role gets no privileges on a new table by default` (catalog self-test on the migrated template);
@@ -416,10 +416,10 @@ A review of the finished tasks against what Tasks 1–6 and the research taught.
   - `catalog flags truncate, column-level and undeclared-relation grants` (self-test, run from an owner session);
   - `library and app source never use console` (hygiene);
   - the dependency audit runs in CI over all dependencies (`pnpm audit --audit-level moderate`), not just production ones. It's a CI step rather than a unit test, so tests never need the network.
-- [ ] **Step 2: Run** `pnpm verify`. Expected: FAIL.
-- [ ] **Step 3: Implement** the files above; run `pnpm dev:up` (it pulls the new image) and `pnpm db:migrate`.
-- [ ] **Step 4: Run** `pnpm verify && pnpm --filter @dms/db db:check`. Expected: PASS. Run the security review.
-- [ ] **Step 5:** Owner review, then commit `git commit -m "chore: harden tasks 1-6 (postgres 16.16, least-privilege grants, audit, log hygiene)"`.
+- [x] **Step 2: Run** `pnpm verify`. Expected: FAIL.
+- [x] **Step 3: Implement** the files above; run `pnpm dev:up` (it pulls the new image) and `pnpm db:migrate`.
+- [x] **Step 4: Run** `pnpm verify && pnpm --filter @dms/db db:check`. Expected: PASS. Run the security review.
+- [x] **Step 5:** Owner review, then commit `git commit -m "chore: harden tasks 1-6 (postgres 16.16, least-privilege grants, audit, log hygiene)"`.
 
 ### Task 7: Dealer listing under forced RLS (lister role)
 
