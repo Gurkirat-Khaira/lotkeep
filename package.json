@@ -25,7 +25,7 @@
     "db:generate": "pnpm --filter @dms/db db:generate"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.9",
+    "@biomejs/biome": "2.6.10",
     "@types/node": "22.20.7",
     "tsx": "4.23.15",
     "turbo": "2.11.13",
